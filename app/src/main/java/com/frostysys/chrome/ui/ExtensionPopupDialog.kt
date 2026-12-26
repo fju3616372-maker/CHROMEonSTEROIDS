@@ -11,6 +11,7 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
@@ -57,8 +58,8 @@ object ExtensionPopupDialog {
         titleSuffix: String = "",
         host: HostBridge? = null
     ) {
-        val targetFile = File(ExtensionStore.extensionDir(ctx, ext.id), pageRelPath)
-        if (!targetFile.isFile) {
+        val targetFile = ExtensionStore.resolveSafeExtensionFile(ctx, ext.id, pageRelPath)
+        if (targetFile == null || !targetFile.isFile) {
             android.widget.Toast.makeText(ctx, "Extension page not found: $pageRelPath", android.widget.Toast.LENGTH_SHORT).show()
             return
         }
@@ -188,6 +189,8 @@ object ExtensionPopupDialog {
             settings.domStorageEnabled = true
             settings.databaseEnabled = true
             settings.allowFileAccess = false
+            settings.allowContentAccess = false
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             settings.loadWithOverviewMode = false
             settings.useWideViewPort = false
             settings.textZoom = 100
@@ -197,54 +200,36 @@ object ExtensionPopupDialog {
 
             addJavascriptInterface(object {
                 @JavascriptInterface
-                fun storageSet(extId: String, area: String, itemsJson: String) {
+                fun storageSet(@Suppress("UNUSED_PARAMETER") extId: String, area: String, itemsJson: String) {
                     runCatching {
                         val obj = JSONObject(itemsJson)
-                        ExtensionStore.setStorageKeys(ctx, extId, area, obj)
+                        ExtensionStore.setStorageKeys(ctx, ext.id, area, obj)
                         val changes = JSONObject()
                         val it = obj.keys()
                         while (it.hasNext()) {
                             val k = it.next()
                             changes.put(k, JSONObject().put("newValue", obj.opt(k)))
                         }
-                        ExtensionBackgroundHost.notifyStorageChanged(extId, area, changes.toString())
+                        ExtensionBackgroundHost.notifyStorageChanged(ext.id, area, changes.toString())
                     }
                 }
 
                 @JavascriptInterface
-                fun storageRemove(extId: String, area: String, keysJson: String) {
+                fun storageRemove(@Suppress("UNUSED_PARAMETER") extId: String, area: String, keysJson: String) {
                     runCatching {
                         val arr = JSONArray(keysJson)
                         val keys = (0 until arr.length()).map { arr.optString(it) }
-                        ExtensionStore.removeStorageKeys(ctx, extId, area, keys)
+                        ExtensionStore.removeStorageKeys(ctx, ext.id, area, keys)
                     }
                 }
 
                 @JavascriptInterface
-                fun storageClear(extId: String, area: String) {
-                    ExtensionStore.clearStorage(ctx, extId, area)
+                fun storageClear(@Suppress("UNUSED_PARAMETER") extId: String, area: String) {
+                    ExtensionStore.clearStorage(ctx, ext.id, area)
                 }
 
                 @JavascriptInterface
-                fun queryTabsJson(): String {
-                    return host?.allTabsJson() ?: run {
-                        val u = host?.activeTabUrl().orEmpty()
-                        val t = host?.activeTabTitle().orEmpty()
-                        JSONArray().put(
-                            JSONObject().apply {
-                                put("id", 1)
-                                put("index", 0)
-                                put("windowId", 1)
-                                put("active", true)
-                                put("highlighted", true)
-                                put("currentWindow", true)
-                                put("url", u)
-                                put("title", t)
-                                put("status", "complete")
-                            }
-                        ).toString()
-                    }
-                }
+                fun queryTabsJson(): String = host?.allTabsJson() ?: ExtensionBackgroundHost.queryTabsSnapshotJson()
 
                 @JavascriptInterface
                 fun openNewTab(url: String) {
@@ -265,13 +250,28 @@ object ExtensionPopupDialog {
                 }
 
                 @JavascriptInterface
-                fun sendMessageToActiveTab(extId: String, msgJson: String) {
-                    ExtensionBackgroundHost.routeMessage(extId, msgJson, "popup")
+                fun sendMessageToActiveTab(@Suppress("UNUSED_PARAMETER") extId: String, msgJson: String) {
+                    ExtensionBackgroundHost.routeMessage(ext.id, msgJson, "popup", "")
                 }
 
                 @JavascriptInterface
-                fun routeRuntimeMessage(extId: String, msgJson: String, source: String) {
-                    ExtensionBackgroundHost.routeMessage(extId, msgJson, source)
+                fun sendMessageToActiveTabWithReply(@Suppress("UNUSED_PARAMETER") extId: String, msgJson: String, reqId: String) {
+                    ExtensionBackgroundHost.routeMessage(ext.id, msgJson, "popup", reqId)
+                }
+
+                @JavascriptInterface
+                fun routeRuntimeMessage(@Suppress("UNUSED_PARAMETER") extId: String, msgJson: String, source: String) {
+                    ExtensionBackgroundHost.routeMessage(ext.id, msgJson, source, "")
+                }
+
+                @JavascriptInterface
+                fun routeRuntimeMessageWithId(@Suppress("UNUSED_PARAMETER") extId: String, msgJson: String, source: String, reqId: String) {
+                    ExtensionBackgroundHost.routeMessage(ext.id, msgJson, source, reqId)
+                }
+
+                @JavascriptInterface
+                fun replyRuntimeMessage(@Suppress("UNUSED_PARAMETER") extId: String, reqId: String, replyJson: String) {
+                    ExtensionBackgroundHost.routeMessageReply(ext.id, reqId, replyJson)
                 }
 
                 @JavascriptInterface
@@ -280,13 +280,26 @@ object ExtensionPopupDialog {
                 }
 
                 @JavascriptInterface
-                fun executeScriptOnActiveTab(extId: String, code: String, fileRel: String) {
+                fun nativeFetchWithHeaders(url: String, method: String, headersJson: String, body: String, contentType: String): String {
+                    return ExtensionBackgroundHost.performNativeFetchWithHeaders(url, method, headersJson, body, contentType)
+                }
+
+                @JavascriptInterface
+                fun getDynamicRulesJson(): String = com.frostysys.chrome.ext.ExtensionRuleEngine.getDynamicRulesJson(ext.id)
+
+                @JavascriptInterface
+                fun updateDynamicRules(removeIdsJson: String, addRulesJson: String) {
+                    com.frostysys.chrome.ext.ExtensionRuleEngine.updateDynamicRules(ext.id, removeIdsJson, addRulesJson)
+                }
+
+                @JavascriptInterface
+                fun executeScriptOnActiveTab(@Suppress("UNUSED_PARAMETER") extId: String, code: String, fileRel: String) {
                     post {
                         val activeWv = host?.activeTabWebView() ?: return@post
                         val script = when {
                             code.isNotBlank() -> code
                             fileRel.isNotBlank() -> {
-                                val f = File(ExtensionStore.extensionDir(ctx, extId), fileRel.trimStart('/'))
+                                val f = ExtensionStore.resolveSafeExtensionFile(ctx, ext.id, fileRel) ?: return@post
                                 if (f.isFile) runCatching { f.readText(Charsets.UTF_8) }.getOrDefault("") else ""
                             }
                             else -> ""
@@ -302,13 +315,13 @@ object ExtensionPopupDialog {
                 }
 
                 @JavascriptInterface
-                fun insertCssOnActiveTab(extId: String, cssCode: String, fileRel: String) {
+                fun insertCssOnActiveTab(@Suppress("UNUSED_PARAMETER") extId: String, cssCode: String, fileRel: String) {
                     post {
                         val activeWv = host?.activeTabWebView() ?: return@post
                         val css = when {
                             cssCode.isNotBlank() -> cssCode
                             fileRel.isNotBlank() -> {
-                                val f = File(ExtensionStore.extensionDir(ctx, extId), fileRel.trimStart('/'))
+                                val f = ExtensionStore.resolveSafeExtensionFile(ctx, ext.id, fileRel) ?: return@post
                                 if (f.isFile) runCatching { f.readText(Charsets.UTF_8) }.getOrDefault("") else ""
                             }
                             else -> ""
@@ -324,7 +337,7 @@ object ExtensionPopupDialog {
                 }
 
                 @JavascriptInterface
-                fun openOptions(extId: String) {
+                fun openOptions(@Suppress("UNUSED_PARAMETER") extId: String) {
                     post {
                         if (ext.optionsPath.isNotBlank()) {
                             sheet.dismiss()

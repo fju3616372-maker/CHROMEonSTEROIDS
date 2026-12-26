@@ -17,6 +17,25 @@ import java.util.zip.ZipOutputStream
  * for Desktop Page Mode, Mobile Reflow Mode, and rich in-app editing — and saves valid .docx archives.
  */
 object DocxCodec {
+    private const val MAX_ENTRY_BYTES = 8 * 1024 * 1024
+    private const val MAX_TOTAL_BYTES = 20 * 1024 * 1024
+    private const val MAX_ENTRIES = 2000
+
+    private fun readEntryBounded(zis: ZipInputStream, maxEntryBytes: Int, remainingBudget: Int): ByteArray? {
+        val cap = minOf(maxEntryBytes, remainingBudget)
+        if (cap <= 0) return null
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val n = zis.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > cap) return null
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
 
     fun docxToHtmlBody(file: File): String {
         var documentXml: ByteArray? = null
@@ -25,24 +44,43 @@ object DocxCodec {
 
         runCatching {
             ZipInputStream(file.inputStream()).use { zis ->
+                var entries = 0
+                var budget = MAX_TOTAL_BYTES
                 while (true) {
                     val entry = zis.nextEntry ?: break
+                    entries++
+                    if (entries > MAX_ENTRIES || budget <= 0) break
                     val name = entry.name.replace('\\', '/')
-                    when {
-                        name == "word/document.xml" -> documentXml = zis.readBytes()
-                        name == "word/_rels/document.xml.rels" -> parseRels(zis.readBytes(), rels)
-                        name.startsWith("word/media/") -> {
-                            val bytes = zis.readBytes()
-                            val ext = name.substringAfterLast('.', "").lowercase()
-                            val mime = when (ext) {
-                                "png" -> "image/png"
-                                "jpg", "jpeg" -> "image/jpeg"
-                                "gif" -> "image/gif"
-                                "webp" -> "image/webp"
-                                else -> "application/octet-stream"
+                    if (!name.contains("..")) {
+                        when {
+                            name == "word/document.xml" -> {
+                                readEntryBounded(zis, MAX_ENTRY_BYTES, budget)?.let {
+                                    documentXml = it
+                                    budget -= it.size
+                                }
                             }
-                            if (mime.startsWith("image/")) {
-                                media[name.removePrefix("word/")] = mime to bytes
+                            name == "word/_rels/document.xml.rels" -> {
+                                readEntryBounded(zis, 1024 * 1024, budget)?.let {
+                                    parseRels(it, rels)
+                                    budget -= it.size
+                                }
+                            }
+                            name.startsWith("word/media/") -> {
+                                val bytes = readEntryBounded(zis, MAX_ENTRY_BYTES, budget)
+                                if (bytes != null) {
+                                    budget -= bytes.size
+                                    val ext = name.substringAfterLast('.', "").lowercase()
+                                    val mime = when (ext) {
+                                        "png" -> "image/png"
+                                        "jpg", "jpeg" -> "image/jpeg"
+                                        "gif" -> "image/gif"
+                                        "webp" -> "image/webp"
+                                        else -> "application/octet-stream"
+                                    }
+                                    if (mime.startsWith("image/")) {
+                                        media[name.removePrefix("word/")] = mime to bytes
+                                    }
+                                }
                             }
                         }
                     }

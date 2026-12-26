@@ -155,6 +155,8 @@ class SettingsActivity : AppCompatActivity() {
             SearchEntry("Share current tab by default", "Attach active page text when opening Steroids", SCREEN_STEROIDS_PERMISSIONS, "share current tab context attach", "AI Permissions"),
             SearchEntry("Save voice assistant history", "Keep voice commands & replies in AI chat history", SCREEN_STEROIDS_PERMISSIONS, "save voice history chat", "AI Permissions"),
             SearchEntry("Auto-listen after speaking", "Automatically re-open mic after TTS reply finishes", SCREEN_STEROIDS_PERMISSIONS, "auto listen mic hands free continuous tts voice", "AI Permissions"),
+            SearchEntry("Hide AI card when speaking", "Show only the voice bar while the assistant is speaking", SCREEN_STEROIDS_PERMISSIONS, "hide card speaking voice overlay bar minimal", "AI Permissions"),
+            SearchEntry("Hide AI text display entirely", "Keep voice replies audio-only without showing text cards", SCREEN_STEROIDS_PERMISSIONS, "hide text voice only audio no card transcript", "AI Permissions"),
             SearchEntry("Microphone permission", "Allow voice prompts inside Steroids", SCREEN_STEROIDS_PERMISSIONS, "mic microphone audio voice", "AI Permissions"),
             SearchEntry("Precise location", "Allow location context for local queries", SCREEN_STEROIDS_PERMISSIONS, "location gps local", "AI Permissions"),
             SearchEntry("AI providers & API keys", "Kilo, OVHcloud, Pollinations, AI Horde, Sandbase, Gemini, Custom", SCREEN_STEROIDS_PROVIDERS, "providers api keys kilo ovh pollinations horde sandbase gemini openai byok"),
@@ -990,11 +992,13 @@ class SettingsActivity : AppCompatActivity() {
     private fun renderSteroidsPermissions() {
         tvTitle.text = "Permissions"
         addSection("Steroids context permissions")
-        addRow(0, 5, "Share current tab by default", "Attach active page text when opening Steroids", checked = ChromePrefs.isSteroidsShareTabDefault(this), onToggle = { ChromePrefs.setSteroidsShareTabDefault(this, it) })
-        addRow(1, 5, "Save voice assistant history", "Keep voice commands & replies in AI chat history", checked = ChromePrefs.isSaveVoiceHistoryEnabled(this), onToggle = { ChromePrefs.setSaveVoiceHistoryEnabled(this, it) })
-        addRow(2, 5, "Auto-listen after speaking", "Re-open mic automatically after the Voice Agent replies", checked = ChromePrefs.isAutoListenAfterSpeakEnabled(this), onToggle = { ChromePrefs.setAutoListenAfterSpeakEnabled(this, it) })
-        addRow(3, 5, "Microphone", "Allow voice prompts inside Steroids", checked = ChromePrefs.isSteroidsMicEnabled(this), onToggle = { ChromePrefs.setSteroidsMicEnabled(this, it) })
-        addRow(4, 5, "Precise location", "Allow location context for local queries", checked = ChromePrefs.isSteroidsLocationEnabled(this), onToggle = { ChromePrefs.setSteroidsLocationEnabled(this, it) })
+        addRow(0, 7, "Share current tab by default", "Attach active page text when opening Steroids", checked = ChromePrefs.isSteroidsShareTabDefault(this), onToggle = { ChromePrefs.setSteroidsShareTabDefault(this, it) })
+        addRow(1, 7, "Save voice assistant history", "Keep voice commands & replies in AI chat history", checked = ChromePrefs.isSaveVoiceHistoryEnabled(this), onToggle = { ChromePrefs.setSaveVoiceHistoryEnabled(this, it) })
+        addRow(2, 7, "Auto-listen after speaking", "Re-open mic automatically after the Voice Agent replies", checked = ChromePrefs.isAutoListenAfterSpeakEnabled(this), onToggle = { ChromePrefs.setAutoListenAfterSpeakEnabled(this, it) })
+        addRow(3, 7, "Hide AI card when speaking", "Show only the voice waveform pill while speaking", checked = ChromePrefs.isHideVoiceCardWhenSpeaking(this), onToggle = { ChromePrefs.setHideVoiceCardWhenSpeaking(this, it) })
+        addRow(4, 7, "Hide AI text display entirely", "Keep responses voice-only without showing text cards", checked = ChromePrefs.isHideVoiceTextEntirely(this), onToggle = { ChromePrefs.setHideVoiceTextEntirely(this, it) })
+        addRow(5, 7, "Microphone", "Allow voice prompts inside Steroids", checked = ChromePrefs.isSteroidsMicEnabled(this), onToggle = { ChromePrefs.setSteroidsMicEnabled(this, it) })
+        addRow(6, 7, "Precise location", "Allow location context for local queries", checked = ChromePrefs.isSteroidsLocationEnabled(this), onToggle = { ChromePrefs.setSteroidsLocationEnabled(this, it) })
     }
 
     private fun renderSteroidsProviders() {

@@ -236,6 +236,7 @@ class MainActivity : AppCompatActivity(), WebAutomationEngine.ActiveBrowserHost 
         }
 
         SteroidsAiRouter.preWarmProviderCatalogs(this)
+        com.frostysys.chrome.ext.ExtensionBackgroundHost.tabsProvider = { buildTabsJsonForExtensions() }
         com.frostysys.chrome.ext.ExtensionBackgroundHost.ensureAllRunning(this)
 
         cometVoiceController = CometVoiceController(
@@ -409,8 +410,7 @@ class MainActivity : AppCompatActivity(), WebAutomationEngine.ActiveBrowserHost 
                 val dlUrl = intent.getStringExtra(com.frostysys.chrome.util.AppIntents.EXTRA_URL) ?: intent.dataString
                 val dlName = intent.getStringExtra(com.frostysys.chrome.util.AppIntents.EXTRA_FILE_NAME)
                 if (!dlUrl.isNullOrBlank() && (dlUrl.startsWith("http://") || dlUrl.startsWith("https://"))) {
-                    val disp = if (!dlName.isNullOrBlank()) "attachment; filename=\"$dlName\"" else null
-                    enqueueDownload(dlUrl, null, disp, null, 0L)
+                    promptExternalDownload(dlUrl, dlName)
                 }
                 return
             }
@@ -428,9 +428,7 @@ class MainActivity : AppCompatActivity(), WebAutomationEngine.ActiveBrowserHost 
                 "tabs" -> b.rootContainer.post { openTabSwitcher() }
                 "open" -> dataUri.getQueryParameter("url")?.takeIf { it.isNotBlank() }?.let { createNewTab(url = it, incognito = false) }
                 "download" -> dataUri.getQueryParameter("url")?.takeIf { it.isNotBlank() }?.let { dlUrl ->
-                    val name = dataUri.getQueryParameter("name")
-                    val disp = if (!name.isNullOrBlank()) "attachment; filename=\"$name\"" else null
-                    enqueueDownload(dlUrl, null, disp, null, 0L)
+                    promptExternalDownload(dlUrl, dataUri.getQueryParameter("name"))
                 }
                 else -> com.frostysys.chrome.util.AppIntents.routeDeepLinkToActivity(this, dataUri)?.let {
                     startActivity(it)
@@ -916,7 +914,7 @@ class MainActivity : AppCompatActivity(), WebAutomationEngine.ActiveBrowserHost 
             settings.builtInZoomControls = true
             settings.displayZoomControls = false
             settings.setSupportZoom(true)
-            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 settings.safeBrowsingEnabled = true
             }
@@ -927,17 +925,30 @@ class MainActivity : AppCompatActivity(), WebAutomationEngine.ActiveBrowserHost 
 
             webViewClient = object : WebViewClient() {
                 override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-                    val u = request?.url?.toString().orEmpty()
-                    val isMain = request?.isForMainFrame == true
+                    val reqUri = request?.url ?: return super.shouldInterceptRequest(view, request)
+                    val u = reqUri.toString()
+                    val isMain = request.isForMainFrame
+                    // Serve extension web_accessible_resources requested from browsing tabs
+                    val virtExtId = com.frostysys.chrome.ext.ExtensionEngine.extractExtensionIdFromVirtualUrl(u)
+                    if (virtExtId != null) {
+                        return com.frostysys.chrome.ext.ExtensionEngine.interceptExtensionResource(
+                            ctx = this@MainActivity,
+                            extId = virtExtId,
+                            uri = reqUri,
+                            activeUrl = tab.url,
+                            enforceWebAccessible = true
+                        )
+                    }
                     if (!isMain && ChromePrefs.isAdBlockEnabled(this@MainActivity) && AdBlocker.isAdOrTracker(u, false)) {
                         return AdBlocker.emptyResponseForUrl(u)
                     }
-                    if (!isMain && com.frostysys.chrome.ext.ExtensionRuleEngine.shouldBlockRequest(this@MainActivity, u, false)) {
+                    val initiatorHost = runCatching { Uri.parse(tab.url).host.orEmpty() }.getOrDefault("")
+                    if (!isMain && com.frostysys.chrome.ext.ExtensionRuleEngine.shouldBlockRequest(this@MainActivity, u, false, initiatorHost)) {
                         return AdBlocker.emptyResponseForUrl(u)
                     }
                     if (!isMain) {
-                        val host = request?.url?.host.orEmpty()
-                        if (host.isNotBlank() && com.frostysys.chrome.util.SecureDnsResolver.isBlockedByActiveDns(this@MainActivity, host)) {
+                        val host = reqUri.host.orEmpty()
+                        if (host.isNotBlank() && com.frostysys.chrome.util.SecureDnsResolver.checkCachedAndWarmAsync(this@MainActivity, host)) {
                             return AdBlocker.emptyResponseForUrl(u)
                         }
                     }
@@ -1015,13 +1026,6 @@ class MainActivity : AppCompatActivity(), WebAutomationEngine.ActiveBrowserHost 
                         if (DocumentViewerActivity.isSupportedDocUrl(rawUrl)) {
                             openInDocumentViewer(rawUrl)
                             return true
-                        }
-                        if (ChromePrefs.isAdBlockEnabled(this@MainActivity)) {
-                            val ytDot = AdBlocker.maybeInjectYouTubeDot(rawUrl)
-                            if (ytDot != null) {
-                                view?.loadUrl(ytDot)
-                                return true
-                            }
                         }
                         return false
                     }
@@ -1126,6 +1130,7 @@ class MainActivity : AppCompatActivity(), WebAutomationEngine.ActiveBrowserHost 
                             }, 3200L)
                         }
                         ChromeStore.saveTabs(this@MainActivity, tabs, activeTabId)
+                        com.frostysys.chrome.ext.ExtensionBackgroundHost.notifyTabEvent("onUpdated", tabs.indexOfFirst { it.id == tab.id } + 1, url, tab.title)
                     }
                 }
             }
@@ -1287,111 +1292,126 @@ class MainActivity : AppCompatActivity(), WebAutomationEngine.ActiveBrowserHost 
                     }
                 }
             }, "CosDinoBridge")
-            addJavascriptInterface(object {
-                @android.webkit.JavascriptInterface
-                fun installFromStore(extId: String?) {
-                    val id = extId?.trim().orEmpty()
-                    if (id.isBlank()) return
-                    runOnUiThread { installExtensionWithFeedback(id) }
-                }
-
-                @android.webkit.JavascriptInterface
-                fun installFromStoreUrl(storeUrl: String?) {
-                    val u = storeUrl?.trim().orEmpty()
-                    if (u.isBlank()) return
-                    runOnUiThread { installExtensionWithFeedback(u) }
-                }
-
-                @android.webkit.JavascriptInterface
-                fun storageSet(extId: String, area: String, itemsJson: String) {
-                    runCatching { com.frostysys.chrome.ext.ExtensionStore.setStorageKeys(this@MainActivity, extId, area, org.json.JSONObject(itemsJson)) }
-                }
-
-                @android.webkit.JavascriptInterface
-                fun storageRemove(extId: String, area: String, keysJson: String) {
-                    runCatching {
-                        val arr = org.json.JSONArray(keysJson)
-                        val keys = (0 until arr.length()).map { arr.optString(it) }
-                        com.frostysys.chrome.ext.ExtensionStore.removeStorageKeys(this@MainActivity, extId, area, keys)
+            // Replace unrestricted CosExtBridge on untrusted browsing tabs with origin-restricted WebMessageListeners
+            if (androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.WEB_MESSAGE_LISTENER)) {
+                val allowedStoreOrigins = setOf(
+                    "https://chromewebstore.google.com",
+                    "https://chrome.google.com",
+                    "https://addons.mozilla.org",
+                    "https://microsoftedge.microsoft.com",
+                    "https://addons.opera.com"
+                )
+                androidx.webkit.WebViewCompat.addWebMessageListener(
+                    this,
+                    "CosStoreBridge",
+                    allowedStoreOrigins
+                ) { _, message, sourceOrigin, isMainFrame, _ ->
+                    if (!isMainFrame) return@addWebMessageListener
+                    val originStr = sourceOrigin.toString().lowercase(java.util.Locale.US)
+                    if (allowedStoreOrigins.none { originStr.startsWith(it) }) return@addWebMessageListener
+                    val raw = message.data ?: return@addWebMessageListener
+                    val json = runCatching { org.json.JSONObject(raw) }.getOrNull() ?: return@addWebMessageListener
+                    val action = json.optString("action")
+                    val target = when (action) {
+                        "install_id" -> json.optString("id").trim()
+                        "install_url" -> json.optString("url").trim()
+                        else -> ""
+                    }
+                    if (target.isBlank()) return@addWebMessageListener
+                    runOnUiThread {
+                        AlertDialog.Builder(this@MainActivity)
+                            .setTitle("Install extension?")
+                            .setMessage("Install extension from ${FaviconLoader.displayHost(originStr)}?\n\n$target")
+                            .setPositiveButton("Install") { _, _ -> installExtensionWithFeedback(target) }
+                            .setNegativeButton("Cancel", null)
+                            .show()
                     }
                 }
 
-                @android.webkit.JavascriptInterface
-                fun storageClear(extId: String, area: String) {
-                    com.frostysys.chrome.ext.ExtensionStore.clearStorage(this@MainActivity, extId, area)
-                }
-
-                @android.webkit.JavascriptInterface
-                fun queryTabsJson(): String = buildTabsJsonForExtensions()
-
-                @android.webkit.JavascriptInterface
-                fun openNewTab(url: String) {
-                    runOnUiThread { createNewTab(url, tab.isIncognito) }
-                }
-
-                @android.webkit.JavascriptInterface
-                fun navigateActiveTab(url: String) {
-                    runOnUiThread { loadInActiveTab(url) }
-                }
-
-                @android.webkit.JavascriptInterface
-                fun reloadActiveTab() {
-                    runOnUiThread { reload() }
-                }
-
-                @android.webkit.JavascriptInterface
-                fun sendMessageToActiveTab(extId: String, msgJson: String) {
-                    runOnUiThread {
-                        val safe = msgJson.ifBlank { "{}" }
-                        evaluateJavascript("if(window.__cosDispatchExtMessage){try{window.__cosDispatchExtMessage($safe);}catch(e){}}", null)
-                    }
-                }
-
-                @android.webkit.JavascriptInterface
-                fun executeScriptOnActiveTab(extId: String, code: String, fileRel: String) {
-                    runOnUiThread {
-                        val s = if (code.isNotBlank()) code else {
-                            val f = java.io.File(com.frostysys.chrome.ext.ExtensionStore.extensionDir(this@MainActivity, extId), fileRel.trimStart('/'))
-                            if (f.isFile) runCatching { f.readText(Charsets.UTF_8) }.getOrDefault("") else ""
+                // Narrow content-script messaging channel: NO nativeFetch, NO installFromStore, NO queryTabsJson
+                androidx.webkit.WebViewCompat.addWebMessageListener(
+                    this,
+                    "CosExtMsgBridge",
+                    setOf("https://*", "http://*")
+                ) { _, message, _, isMainFrame, _ ->
+                    if (!isMainFrame) return@addWebMessageListener
+                    val raw = message.data ?: return@addWebMessageListener
+                    if (raw.length > 256 * 1024) return@addWebMessageListener
+                    val json = runCatching { org.json.JSONObject(raw) }.getOrNull() ?: return@addWebMessageListener
+                    val extId = json.optString("extId").trim()
+                    if (extId.isBlank()) return@addWebMessageListener
+                    val installed = com.frostysys.chrome.ext.ExtensionStore.get(this@MainActivity, extId)
+                    if (installed == null || !installed.enabled) return@addWebMessageListener
+                    when (json.optString("type")) {
+                        "runtime_msg" -> {
+                            com.frostysys.chrome.ext.ExtensionBackgroundHost.routeMessage(
+                                installed.id,
+                                json.optString("msgJson", "{}"),
+                                "content",
+                                json.optString("reqId")
+                            )
                         }
-                        if (s.isNotBlank()) evaluateJavascript("(function(){try{\n$s\n}catch(e){}})();", null)
-                    }
-                }
-
-                @android.webkit.JavascriptInterface
-                fun insertCssOnActiveTab(extId: String, cssCode: String, fileRel: String) {
-                    runOnUiThread {
-                        val css = if (cssCode.isNotBlank()) cssCode else {
-                            val f = java.io.File(com.frostysys.chrome.ext.ExtensionStore.extensionDir(this@MainActivity, extId), fileRel.trimStart('/'))
-                            if (f.isFile) runCatching { f.readText(Charsets.UTF_8) }.getOrDefault("") else ""
+                        "runtime_reply" -> {
+                            com.frostysys.chrome.ext.ExtensionBackgroundHost.routeMessageReply(
+                                installed.id,
+                                json.optString("reqId"),
+                                json.optString("replyJson", "null")
+                            )
                         }
-                        if (css.isNotBlank()) {
-                            val q = org.json.JSONObject.quote(css)
-                            evaluateJavascript("(function(){var s=document.createElement('style');s.textContent=$q;(document.head||document.documentElement).appendChild(s);})();", null)
+                        "storage_set" -> {
+                            val area = json.optString("area", "local")
+                            if (area in setOf("local", "sync", "session")) {
+                                runCatching {
+                                    val items = org.json.JSONObject(json.optString("itemsJson", "{}"))
+                                    com.frostysys.chrome.ext.ExtensionStore.setStorageKeys(this@MainActivity, installed.id, area, items)
+                                }
+                            }
                         }
-                    }
-                }
-
-                @android.webkit.JavascriptInterface
-                fun routeRuntimeMessage(extId: String, msgJson: String) {
-                    com.frostysys.chrome.ext.ExtensionBackgroundHost.routeMessage(extId, msgJson, "content")
-                }
-
-                @android.webkit.JavascriptInterface
-                fun nativeFetch(url: String, method: String, body: String, contentType: String): String {
-                    return com.frostysys.chrome.ext.ExtensionBackgroundHost.performNativeFetch(url, method, body, contentType)
-                }
-
-                @android.webkit.JavascriptInterface
-                fun openOptions(extId: String) {
-                    runOnUiThread {
-                        val ext = com.frostysys.chrome.ext.ExtensionStore.get(this@MainActivity, extId) ?: return@runOnUiThread
-                        if (ext.optionsPath.isNotBlank()) {
-                            ExtensionPopupDialog.show(this@MainActivity, ext, ext.optionsPath, "Options", extensionHostBridge)
+                        "storage_remove" -> {
+                            val area = json.optString("area", "local")
+                            if (area in setOf("local", "sync", "session")) {
+                                runCatching {
+                                    val arr = org.json.JSONArray(json.optString("keysJson", "[]"))
+                                    val keys = (0 until arr.length()).map { arr.optString(it) }
+                                    com.frostysys.chrome.ext.ExtensionStore.removeStorageKeys(this@MainActivity, installed.id, area, keys)
+                                }
+                            }
                         }
                     }
                 }
-            }, "CosExtBridge")
+            }
+            // Register true document_start scripts early when supported by WebView
+            if (androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.DOCUMENT_START_SCRIPT) &&
+                ChromePrefs.isExtensionsEnabled(this@MainActivity)
+            ) {
+                runCatching {
+                    val enabled = com.frostysys.chrome.ext.ExtensionStore.list(this@MainActivity).filter { it.enabled }
+                    for (ext in enabled) {
+                        val startScripts = ext.contentScripts.filter { it.runAt == "document_start" }
+                        if (startScripts.isEmpty()) continue
+                        val patternsJson = org.json.JSONArray().apply {
+                            startScripts.forEach { cs -> cs.matches.forEach { put(it) } }
+                        }.toString()
+                        val codeBuf = StringBuilder()
+                        codeBuf.append("(function(){var u=location.href;if(!/^https?:/i.test(u))return;")
+                        codeBuf.append("var pats=").append(patternsJson).append(";")
+                        codeBuf.append("var ok=pats.some(function(p){if(p==='<all_urls>')return true;var re=new RegExp('^'+p.replace(/[.+?^\${}()|[\\]\\\\]/g,'\\\\$&').replace(/\\*/g,'.*')+'$','i');return re.test(u);});")
+                        codeBuf.append("if(!ok)return;")
+                        codeBuf.append(com.frostysys.chrome.ext.ExtensionEngine.buildChromeApiShimJs(this@MainActivity, ext, "", "content"))
+                        for (cs in startScripts) {
+                            for (jsRel in cs.jsFiles) {
+                                val f = com.frostysys.chrome.ext.ExtensionStore.resolveSafeExtensionFile(this@MainActivity, ext.id, jsRel) ?: continue
+                                if (f.isFile) {
+                                    val txt = runCatching { f.readText(Charsets.UTF_8) }.getOrDefault("")
+                                    if (txt.isNotBlank()) codeBuf.append("\ntry{\n").append(txt).append("\n}catch(e){}")
+                                }
+                            }
+                        }
+                        codeBuf.append("})();")
+                        androidx.webkit.WebViewCompat.addDocumentStartJavaScript(this, codeBuf.toString(), setOf("*"))
+                    }
+                }
+            }
         }
         applyWebViewPrefs(wv, tab)
         webViews[tab.id] = wv
@@ -1425,13 +1445,6 @@ class MainActivity : AppCompatActivity(), WebAutomationEngine.ActiveBrowserHost 
             }
             if (com.frostysys.chrome.ext.ExtensionStore.isStoreHost(clean)) {
                 com.frostysys.chrome.ext.ExtensionEngine.injectStoreHelper(view, clean)
-            }
-            if (ChromePrefs.isAdBlockEnabled(this)) {
-                val ytDot = AdBlocker.maybeInjectYouTubeDot(clean)
-                if (ytDot != null) {
-                    view?.loadUrl(ytDot)
-                    return
-                }
             }
             // Evaluate user-defined Automatic URL Triggers (.str) when not recording
             if (recordMode == RecordMode.NONE && view != null) {
@@ -3578,5 +3591,30 @@ class MainActivity : AppCompatActivity(), WebAutomationEngine.ActiveBrowserHost 
                 }
             }
         })
+    }
+    private fun promptExternalDownload(dlUrl: String, dlName: String?) {
+        val cleanUrl = dlUrl.trim()
+        if (!cleanUrl.startsWith("http://", true) && !cleanUrl.startsWith("https://", true)) return
+        val label = dlName?.takeIf { it.isNotBlank() } ?: cleanUrl.substringAfterLast('/').substringBefore('?').ifBlank { cleanUrl }
+        b.rootContainer.post {
+            AlertDialog.Builder(this)
+                .setTitle("Download file?")
+                .setMessage("Another app requested downloading:\n\n$label\n\nFrom: ${FaviconLoader.displayHost(cleanUrl)}")
+                .setPositiveButton("Download") { _, _ ->
+                    val safeName = dlName?.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                    val disp = if (!safeName.isNullOrBlank()) "attachment; filename=\"$safeName\"" else null
+                    enqueueDownload(cleanUrl, null, disp, null, 0L)
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            com.frostysys.chrome.ext.ExtensionBackgroundHost.trimMemory(keepCount = if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) 0 else 2)
+        }
     }
 }

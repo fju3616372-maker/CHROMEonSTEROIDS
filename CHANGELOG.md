@@ -6,6 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.11] - 2026-12-26 (`versionCode 13`)
+
+Refined **Live Voice controls** (tap activates voice, press-and-hold reveals typing without opening keyboard, auto-listen after speech, new hide toggles), isolated **WebExtension message buses** with async reply correlation, `_locales` i18n, and rebuilt MV3 **DNR rules**, comprehensive **security hardening** across browsing tabs, extension sandboxing, localhost AI server, updater, TLS, DNS, backups, and exports, plus **6 new Help Center guides (62 total)**.
+
+### Added
+- **Voice Display Toggles (`SettingsActivity`, `ChromePrefs`, `CometVoiceController`)**: Added **Hide AI card when speaking** and **Hide AI text display entirely** (both off by default).
+- **Isolated Extension Messaging & i18n (`ExtensionEngine.kt`, `ExtensionBackgroundHost.kt`)**: Added per-extension isolated buses, async `reqId` reply correlation (Promise + callback, 10s timeout), `_locales` placeholder loading, `importScripts()` shim, `onInstalled`/`onStartup` dispatch, `tabsProvider`/`onUpdated` events, and dynamic DNR rule methods.
+- **6 New Help Center Guides (`62 Guides`)**: Added `voice-controls-and-display.html`, `extension-isolation-and-messaging.html`, `extension-sandbox-and-permissions.html`, `local-ai-server-security.html`, `verified-updates-and-tls.html`, and `geckoview-roadmap.html`.
+
+### Changed & Fixed
+- Single-tapping the amber button or voice waveform pill activates voice directly; press-and-hold or card tap shows the typing bar without auto-opening the keyboard; only tapping the input box opens the keyboard. Both `CometVoiceController` and `VoiceAgentDialog` wait `300ms` after speech completes before resuming listening.
+- Rebuilt `ExtensionRuleEngine.kt` with accurate `urlFilter`, length-guarded `regexFilter`, resource-type/initiator-domain filters, priority sorting, and bounded limits; added LRU cap (`MAX_BG_HOSTS = 8`) and `onTrimMemory` cleanup.
+- Upgraded `SecureDnsResolver.kt` with synchronized 5-minute TTL caching and async background warming.
+- Fixed `routeRuntimeMessage` arity bug, unintercepted `cos-ext-*.local` assets in tabs, orphaned sanitized storage keys on uninstall, and root cache document exports.
+- Disabled automatic YouTube trailing-dot URL rewriting (kept dot stripping recovery) and added confirmation dialogs for external install/download intents.
+
+### Security & Privacy
+- Replaced global `CosExtBridge` in browsing tabs with origin-restricted `CosStoreBridge` and narrow `CosExtMsgBridge` web message listeners.
+- Enforced canonical extension path confinement (`resolveSafeExtensionFile`), MV2/MV3 `web_accessible_resources` checks, modern TLS + local-address blocking on extension fetches, and strict `ext.id` bridge scoping.
+- Hardened `LocalOpenAiServer` to loopback-only with mandatory Keystore-backed Bearer auth (constant-time check), no wildcard CORS, and `nosniff`/`no-store` headers.
+- Hardened `ChromeUpdater` with modern TLS, pinned hosts, fail-closed SHA-256 verification, and installed-app signing cert matching.
+- Disabled default cleartext traffic and mixed content, narrowed `FileProvider` paths, bounded CRX/ZIP/DOCX unpacking, and excluded sensitive prefs from cloud backups and device transfers.
+- Bumped to **`v0.11` (`versionCode = 13`)**.
+
+---
+
 ## [0.10] - 2026-12-26 (`versionCode 10`)
 
 Comet-style **Live Voice Agent** & refreshed AI chat sheet with inline dictation, persistent **WebExtension background host** with byte-0 API injection, MV3 **declarativeNetRequest** blocking, **YouTube AdBlock & SponsorBlock** boosters, fixed **Opera Add-ons** & store tab launches, popup scroll lock, edge-to-edge **Extensions UI**, and **7 new Help Center guides (56 total)**.

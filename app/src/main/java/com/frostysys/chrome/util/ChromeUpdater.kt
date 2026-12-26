@@ -20,7 +20,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import android.content.pm.PackageManager
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionSpec
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -61,12 +63,61 @@ object ChromeUpdater {
     const val GITHUB_LATEST_API_URL = "https://api.github.com/repos/$REPO/releases/latest"
     const val RELEASES_PAGE_URL = "https://github.com/$REPO/releases"
 
+    private val ALLOWED_RELEASE_HOSTS = setOf(
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com"
+    )
+    private val SHA256_REGEX = Regex("^[0-9a-f]{64}$")
+
     private val client = OkHttpClient.Builder()
+        .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS))
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
+
+    private fun isAllowedReleaseUrl(url: String): Boolean {
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
+        if (!uri.scheme.equals("https", ignoreCase = true)) return false
+        val host = uri.host?.lowercase(Locale.ROOT).orEmpty()
+        return host in ALLOWED_RELEASE_HOSTS
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getPackageSigningDigests(pm: PackageManager, pkgInfo: android.content.pm.PackageInfo?): Set<String> {
+        if (pkgInfo == null) return emptySet()
+        val sigs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            pkgInfo.signingInfo?.let { info ->
+                if (info.hasMultipleSigners()) info.apkContentsSigners else info.signingCertificateHistory
+            }
+        } else {
+            pkgInfo.signatures
+        } ?: return emptySet()
+        return sigs.mapNotNull { sig ->
+            runCatching {
+                MessageDigest.getInstance("SHA-256").digest(sig.toByteArray())
+                    .joinToString("") { "%02x".format(it) }
+            }.getOrNull()
+        }.toSet()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun verifyArchiveMatchesAppSignature(context: Context, apkFile: File): Boolean {
+        val pm = context.packageManager
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            PackageManager.GET_SIGNATURES
+        }
+        val installedInfo = runCatching { pm.getPackageInfo(context.packageName, flags) }.getOrNull() ?: return false
+        val archiveInfo = runCatching { pm.getPackageArchiveInfo(apkFile.absolutePath, flags) }.getOrNull() ?: return false
+        if (archiveInfo.packageName != context.packageName) return false
+        val installedDigests = getPackageSigningDigests(pm, installedInfo)
+        val archiveDigests = getPackageSigningDigests(pm, archiveInfo)
+        return installedDigests.isNotEmpty() && archiveDigests.isNotEmpty() && installedDigests.intersect(archiveDigests).isNotEmpty()
+    }
 
     suspend fun checkForUpdates(): Result<ChromeUpdateInfo> = withContext(Dispatchers.IO) {
         runCatching {
@@ -104,6 +155,9 @@ object ChromeUpdater {
             }
             val apkUrl = json.optString("apk_url").ifBlank {
                 "https://github.com/$REPO/releases/download/$tag/$apkName"
+            }
+            if (!isAllowedReleaseUrl(ensureHttps(apkUrl))) {
+                error("Ignoring untrusted APK download host.")
             }
             if (!apkUrl.lowercase(Locale.ROOT).contains("chromeonsteroids")) {
                 error("Ignoring non-Chrome on Steroids APK URL.")
@@ -300,12 +354,16 @@ object ChromeUpdater {
         onProgress: (downloadedBytes: Long, totalBytes: Long, statusText: String) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
-            require(info.apkUrl.startsWith("https://")) { "Refusing insecure non-HTTPS APK URL." }
+            require(isAllowedReleaseUrl(info.apkUrl)) { "Refusing untrusted or non-HTTPS APK download host." }
+            require(info.sha256.lowercase(Locale.ROOT).matches(SHA256_REGEX)) {
+                "Update verification failed: missing or invalid SHA-256 checksum for ${info.apkName}."
+            }
             val dir = File(context.cacheDir, "updates").apply { mkdirs() }
             // Keep cache tidy by removing older APKs
             dir.listFiles()?.forEach { old -> if (old.isFile && old.name != info.apkName) old.delete() }
-            val outFile = File(dir, info.apkName.ifBlank { "ChromeOnSteroids-update.apk" })
-            val tmpFile = File(dir, "${outFile.name}.part")
+            val safeName = info.apkName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "ChromeOnSteroids-update.apk" }
+            val outFile = File(dir, safeName)
+            val tmpFile = File(dir, "$safeName.part")
             if (tmpFile.exists()) tmpFile.delete()
 
             onProgress(0L, info.apkSize, "Connecting to GitHub Releases…")
@@ -341,16 +399,14 @@ object ChromeUpdater {
 
                 val actualSha = md.digest().joinToString("") { "%02x".format(it) }
                 onProgress(copied, total, "Verifying SHA-256 checksum…")
-                if (info.sha256.isNotBlank() && !actualSha.equals(info.sha256, ignoreCase = true)) {
+                if (!actualSha.equals(info.sha256, ignoreCase = true)) {
                     tmpFile.delete()
                     error("SHA-256 checksum mismatch!\nExpected: ${info.sha256.take(16)}…\nActual: ${actualSha.take(16)}…")
                 }
-                val archivePkg = context.packageManager
-                    .getPackageArchiveInfo(tmpFile.absolutePath, 0)
-                    ?.packageName
-                if (!archivePkg.isNullOrBlank() && archivePkg != context.packageName) {
+                onProgress(copied, total, "Verifying app signing certificate…")
+                if (!verifyArchiveMatchesAppSignature(context, tmpFile)) {
                     tmpFile.delete()
-                    error("Downloaded APK belongs to a different app ($archivePkg) and was blocked.")
+                    error("Downloaded APK signature or package ID does not match the installed app and was blocked.")
                 }
                 if (outFile.exists()) outFile.delete()
                 check(tmpFile.renameTo(outFile)) { "Could not finalize downloaded APK file." }
@@ -381,12 +437,9 @@ object ChromeUpdater {
             Toast.makeText(activity, "Downloaded APK file is missing.", Toast.LENGTH_SHORT).show()
             return false
         }
-        val archivePkg = activity.packageManager
-            .getPackageArchiveInfo(apkFile.absolutePath, 0)
-            ?.packageName
-        if (!archivePkg.isNullOrBlank() && archivePkg != activity.packageName) {
+        if (!verifyArchiveMatchesAppSignature(activity, apkFile)) {
             apkFile.delete()
-            Toast.makeText(activity, "Blocked APK for a different app ($archivePkg).", Toast.LENGTH_LONG).show()
+            Toast.makeText(activity, "Blocked APK with mismatched package or signing certificate.", Toast.LENGTH_LONG).show()
             return false
         }
         if (!canInstallApks(activity)) {

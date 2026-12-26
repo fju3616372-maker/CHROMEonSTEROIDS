@@ -106,7 +106,9 @@ class VoiceAgentDialog(
                     override fun onDone(utteranceId: String?) {
                         if (utteranceId == "cos_voice_reply_final" && !isClosing && ChromePrefs.isAutoListenAfterSpeakEnabled(host)) {
                             host.runOnUiThread {
-                                if (!isClosing && isShowing) startListening()
+                                waveContainer.postDelayed({
+                                    if (!isClosing && isShowing) startListening()
+                                }, 300L)
                             }
                         }
                     }

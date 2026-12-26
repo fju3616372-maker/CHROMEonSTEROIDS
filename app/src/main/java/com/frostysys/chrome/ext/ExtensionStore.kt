@@ -8,6 +8,7 @@ import com.frostysys.chrome.model.ChromeExtension
 import com.frostysys.chrome.model.ExtensionContentScript
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionSpec
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
@@ -41,6 +42,7 @@ object ExtensionStore {
     private const val STORAGE_PREFIX = "ext_storage_"
     private const val MAX_EXTRACTED_BYTES = 120L * 1024L * 1024L
     private const val MAX_DOWNLOAD_BYTES = 60L * 1024L * 1024L
+    private const val MAX_ARCHIVE_ENTRIES = 4000
 
     const val CWS_HOME_URL = "https://chromewebstore.google.com/"
     const val AMO_HOME_URL = "https://addons.mozilla.org/en-US/firefox/extensions/"
@@ -81,6 +83,7 @@ object ExtensionStore {
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS))
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
             .followRedirects(true)
@@ -93,6 +96,86 @@ object ExtensionStore {
     fun extensionsRoot(ctx: Context): File = File(ctx.filesDir, "extensions").apply { mkdirs() }
 
     fun extensionDir(ctx: Context, id: String): File = File(extensionsRoot(ctx), sanitizeId(id))
+
+    /**
+     * Resolves a relative path inside an extension directory with strict canonical containment.
+     * Rejects null bytes, backslashes, parent traversal (`..`), absolute paths, and symlinks
+     * escaping the extension root.
+     */
+    fun resolveSafeExtensionFile(ctx: Context, extId: String, relPath: String): File? {
+        if (relPath.isBlank() || relPath.contains('\u0000')) return null
+        val cleaned = relPath.replace('\\', '/').trimStart('/')
+        if (cleaned.isBlank() || cleaned.contains("..") || cleaned.startsWith("/")) return null
+        val root = extensionDir(ctx, extId)
+        val rootCanonical = runCatching { root.canonicalPath + File.separator }.getOrNull() ?: return null
+        val candidate = File(root, cleaned)
+        val candidateCanonical = runCatching { candidate.canonicalPath }.getOrNull() ?: return null
+        if (!candidateCanonical.startsWith(rootCanonical)) return null
+        return candidate
+    }
+
+    private fun warPatternMatches(patternRaw: String, relPathRaw: String): Boolean {
+        val pattern = patternRaw.replace('\\', '/').trimStart('/').lowercase(Locale.US)
+        val relPath = relPathRaw.replace('\\', '/').trimStart('/').lowercase(Locale.US)
+        if (pattern.isBlank() || relPath.isBlank()) return false
+        if (pattern == relPath) return true
+        val regex = Regex("^" + pattern.split("*").joinToString(".*") { Regex.escape(it) } + "$")
+        return regex.matches(relPath)
+    }
+
+    /**
+     * Enforces manifest.json `web_accessible_resources` (both MV2 string arrays and MV3 object arrays)
+     * before serving extension assets to untrusted web origins.
+     */
+    fun isWebAccessibleResource(ctx: Context, extId: String, relPath: String): Boolean {
+        val cleaned = relPath.replace('\\', '/').trimStart('/')
+        if (cleaned.isBlank() || cleaned.contains("..") || cleaned.contains('\u0000')) return false
+        val manifestFile = resolveSafeExtensionFile(ctx, extId, "manifest.json") ?: return false
+        if (!manifestFile.isFile) return false
+        return runCatching {
+            val manifest = JSONObject(manifestFile.readText(Charsets.UTF_8))
+            val war = manifest.optJSONArray("web_accessible_resources") ?: return@runCatching false
+            for (i in 0 until war.length()) {
+                val entry = war.opt(i)
+                when (entry) {
+                    is String -> if (warPatternMatches(entry, cleaned)) return@runCatching true
+                    is JSONObject -> {
+                        val resArr = entry.optJSONArray("resources") ?: continue
+                        for (j in 0 until resArr.length()) {
+                            if (warPatternMatches(resArr.optString(j), cleaned)) return@runCatching true
+                        }
+                    }
+                }
+            }
+            false
+        }.getOrDefault(false)
+    }
+
+    /** Loads `_locales/<lang>/messages.json` for runtime `chrome.i18n.getMessage()` substitution. */
+    fun loadMessagesJson(ctx: Context, extId: String): JSONObject {
+        val extDir = extensionDir(ctx, extId)
+        val manifestDefault = runCatching {
+            val mf = resolveSafeExtensionFile(ctx, extId, "manifest.json")
+            if (mf != null && mf.isFile) JSONObject(mf.readText(Charsets.UTF_8)).optString("default_locale") else ""
+        }.getOrDefault("")
+        val deviceLang = Locale.getDefault().let { "${it.language}_${it.country}" }
+        val deviceShort = Locale.getDefault().language
+        val candidates = listOfNotNull(
+            deviceLang.takeIf { it.isNotBlank() && it != "_" },
+            deviceShort.takeIf { it.isNotBlank() },
+            manifestDefault.takeIf { it.isNotBlank() },
+            "en",
+            "en_US",
+            "en_GB"
+        ) + (File(extDir, "_locales").list()?.toList() ?: emptyList())
+        for (loc in candidates.distinct()) {
+            val msgFile = resolveSafeExtensionFile(ctx, extId, "_locales/$loc/messages.json") ?: continue
+            if (!msgFile.isFile || msgFile.length() > 2L * 1024L * 1024L) continue
+            val parsed = runCatching { JSONObject(msgFile.readText(Charsets.UTF_8)) }.getOrNull()
+            if (parsed != null) return parsed
+        }
+        return JSONObject()
+    }
 
     private fun sanitizeId(raw: String): String =
         raw.lowercase(Locale.US).replace(Regex("[^a-z0-9_-]"), "_").replace(Regex("_+"), "_").trim('_').take(48)
@@ -227,10 +310,14 @@ object ExtensionStore {
     }
 
     fun remove(ctx: Context, id: String) {
-        saveAll(ctx, list(ctx).filterNot { it.id == id })
+        val safeId = sanitizeId(id)
+        saveAll(ctx, list(ctx).filterNot { it.id == id || sanitizeId(it.id) == safeId })
         runCatching { extensionDir(ctx, id).deleteRecursively() }
         val ed = prefs(ctx).edit()
-        listOf("local", "sync", "session").forEach { area -> ed.remove("${STORAGE_PREFIX}${area}_$id") }
+        listOf("local", "sync", "session").forEach { area ->
+            ed.remove("${STORAGE_PREFIX}${area}_$safeId")
+            ed.remove("${STORAGE_PREFIX}${area}_$id")
+        }
         ed.apply()
     }
 
@@ -303,7 +390,7 @@ object ExtensionStore {
 
     fun loadIconBitmap(ctx: Context, ext: ChromeExtension): Bitmap? {
         if (ext.iconPath.isBlank()) return null
-        val file = File(extensionDir(ctx, ext.id), ext.iconPath)
+        val file = resolveSafeExtensionFile(ctx, ext.id, ext.iconPath) ?: return null
         if (!file.isFile) return null
         return runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull()
     }
@@ -658,8 +745,11 @@ object ExtensionStore {
                 while (true) {
                     val entry = zis.nextEntry ?: break
                     entryCount++
+                    if (entryCount > MAX_ARCHIVE_ENTRIES) {
+                        throw IllegalStateException("Extension archive exceeds maximum entry limit ($MAX_ARCHIVE_ENTRIES files).")
+                    }
                     val rawName = entry.name.replace('\\', '/').trimStart('/')
-                    if (rawName.isBlank() || rawName.contains("..")) {
+                    if (rawName.isBlank() || rawName.contains("..") || rawName.contains('\u0000')) {
                         zis.closeEntry()
                         continue
                     }
@@ -747,22 +837,28 @@ object ExtensionStore {
         ) {
             val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
             val version = bb.getInt(4)
-            val zipStart = when (version) {
+            val zipStartLong: Long = when (version) {
                 2 -> {
-                    val pubLen = bb.getInt(8)
-                    val sigLen = bb.getInt(12)
-                    16 + pubLen + sigLen
+                    val pubLen = bb.getInt(8).toLong() and 0xFFFFFFFFL
+                    val sigLen = bb.getInt(12).toLong() and 0xFFFFFFFFL
+                    if (pubLen > MAX_DOWNLOAD_BYTES || sigLen > MAX_DOWNLOAD_BYTES) {
+                        throw IllegalStateException("Corrupted CRX2 header lengths.")
+                    }
+                    16L + pubLen + sigLen
                 }
                 3 -> {
-                    val headerLen = bb.getInt(8)
-                    12 + headerLen
+                    val headerLen = bb.getInt(8).toLong() and 0xFFFFFFFFL
+                    if (headerLen > MAX_DOWNLOAD_BYTES) {
+                        throw IllegalStateException("Corrupted CRX3 header length.")
+                    }
+                    12L + headerLen
                 }
                 else -> throw IllegalStateException("Unsupported CRX version: $version")
             }
-            if (zipStart <= 0 || zipStart >= bytes.size) {
+            if (zipStartLong <= 0L || zipStartLong >= bytes.size.toLong()) {
                 throw IllegalStateException("Corrupted CRX header.")
             }
-            return bytes.copyOfRange(zipStart, bytes.size)
+            return bytes.copyOfRange(zipStartLong.toInt(), bytes.size)
         }
         // Fallback: search for PK\x03\x04 signature in headerless payloads
         for (i in 0 until minOf(bytes.size - 4, 4096)) {

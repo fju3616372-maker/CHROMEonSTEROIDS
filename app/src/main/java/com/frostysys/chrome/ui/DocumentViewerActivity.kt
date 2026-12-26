@@ -339,7 +339,8 @@ class DocumentViewerActivity : AppCompatActivity() {
             showLoading(true, "Saving document…")
             val ok = withContext(Dispatchers.IO) {
                 runCatching {
-                    val tempOut = File(cacheDir, "export_${System.currentTimeMillis()}.${if (docKind == DocKind.PDF) "pdf" else "docx"}")
+                    val exportsDir = File(cacheDir, "exports").apply { mkdirs() }
+                    val tempOut = File(exportsDir, "export_${System.currentTimeMillis()}.${if (docKind == DocKind.PDF) "pdf" else "docx"}")
                     val generated = if (docKind == DocKind.PDF) {
                         if (mode == ViewMode.EDIT) {
                             PdfTextParser.writeTextToPdf(extractedPdfText, tempOut, docTitle.substringBeforeLast('.'))
@@ -369,7 +370,8 @@ class DocumentViewerActivity : AppCompatActivity() {
         b.docWebView.evaluateJavascript("window.__getDocText()") { raw ->
             val plain = unquoteJsString(raw).ifBlank { docTitle }
             lifecycleScope.launch {
-                val outFile = File(cacheDir, "${docTitle.substringBeforeLast('.')}.pdf")
+                val exportsDir = File(cacheDir, "exports").apply { mkdirs() }
+                val outFile = File(exportsDir, "${docTitle.substringBeforeLast('.').replace(Regex("[^a-zA-Z0-9._-]"), "_")}.pdf")
                 val ok = withContext(Dispatchers.IO) { PdfTextParser.writeTextToPdf(plain, outFile, docTitle.substringBeforeLast('.')) }
                 if (ok) {
                     val uri = FileProvider.getUriForFile(this@DocumentViewerActivity, "$packageName.fileprovider", outFile)
@@ -402,7 +404,8 @@ class DocumentViewerActivity : AppCompatActivity() {
 
     private fun materializeUriToCache(uri: Uri, name: String): File? {
         val ext = if (docKind == DocKind.PDF) "pdf" else "docx"
-        val out = File(cacheDir, "doc_${System.currentTimeMillis()}_${name.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(40)}.$ext")
+        val exportsDir = File(cacheDir, "exports").apply { mkdirs() }
+        val out = File(exportsDir, "doc_${System.currentTimeMillis()}_${name.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(40)}.$ext")
         return if (uri.scheme == "http" || uri.scheme == "https") {
             val client = OkHttpClient.Builder()
                 .connectTimeout(20, TimeUnit.SECONDS)

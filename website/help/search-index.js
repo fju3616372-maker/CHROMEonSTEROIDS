@@ -11,7 +11,7 @@ window.COS_HELP_INDEX = [
     "title": "Installation & APK Files",
     "section": "Start Here",
     "keywords": "install apk sideload github fdroid unknown sources update",
-    "summary": "How to download, verify, and install ChromeOnSteroids-v0.10-github.apk on Android phones and tablets."
+    "summary": "How to download, verify, and install ChromeOnSteroids-v0.11-github.apk on Android phones and tablets."
   },
   {
     "file": "first-launch-overview.html",
@@ -390,5 +390,47 @@ window.COS_HELP_INDEX = [
     "section": "Page Tools & Menu",
     "keywords": "troubleshooting extensions blank popup splash screen delete button zoom webview",
     "summary": "Fixes for blank popups, stuck loading splashes, action button layout, and Android System WebView extension limits."
+  },
+  {
+    "file": "voice-controls-and-display.html",
+    "title": "Voice Controls & Display Settings",
+    "section": "Steroids AI",
+    "keywords": "voice controls tap hold yellow button keyboard auto listen tts speaking hide card hide ai text settings",
+    "summary": "How tap vs. press-and-hold controls work in Live Voice Mode, automatic mic turn-on after AI speech, and Settings toggles to hide the AI card or text display."
+  },
+  {
+    "file": "extension-isolation-and-messaging.html",
+    "title": "Extension Isolation & Messaging",
+    "section": "Page Tools & Menu",
+    "keywords": "extension isolation message bus sendMessage reply correlation reqId locales i18n service worker importScripts",
+    "summary": "How v0.11 isolates extension message buses, correlates async sendMessage replies, loads _locales i18n strings, and powers MV3 service workers."
+  },
+  {
+    "file": "extension-sandbox-and-permissions.html",
+    "title": "Extension Sandbox & Permissions",
+    "section": "Page Tools & Menu",
+    "keywords": "extension sandbox permissions web_accessible_resources path traversal store bridge origin dnr declarativeNetRequest",
+    "summary": "How Chrome on Steroids v0.11 protects browsing tabs with origin-scoped store installs, web_accessible_resources enforcement, canonical file confinement, and enhanced DNR rules."
+  },
+  {
+    "file": "local-ai-server-security.html",
+    "title": "Local AI Server Security",
+    "section": "Steroids AI",
+    "keywords": "local ai server localhost loopback bearer token keystore cors security bridge 11435",
+    "summary": "How the built-in OpenAI-compatible localhost bridge enforces loopback-only binding, mandatory Keystore-backed Bearer tokens, and strict local-only headers."
+  },
+  {
+    "file": "verified-updates-and-tls.html",
+    "title": "Verified Updates & TLS Policy",
+    "section": "Privacy & Security",
+    "keywords": "verified updates tls https modern signature sha256 fileprovider backup rules security",
+    "summary": "How v0.11 hardens in-app APK verification, enforces HTTPS-first modern TLS, narrows FileProvider paths, and protects backup preferences."
+  },
+  {
+    "file": "geckoview-roadmap.html",
+    "title": "GeckoView Extension Roadmap",
+    "section": "Page Tools & Menu",
+    "keywords": "geckoview roadmap webview limitations desktop extensions native engine migration",
+    "summary": "Understand why Android System WebView limits complex desktop extensions and our phased roadmap toward native GeckoView WebExtension support."
   }
 ];

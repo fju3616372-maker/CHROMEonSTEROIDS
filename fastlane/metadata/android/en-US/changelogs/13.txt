@@ -1,0 +1,5 @@
+- Refined Live Voice controls: tapping the voice pill or amber button activates voice directly, press-and-hold reveals typing without auto-opening the keyboard, and listening resumes automatically after AI speech finishes.
+- Added Settings toggles to hide the AI card when speaking or hide the AI text display entirely (both off by default).
+- Upgraded WebExtension runtime with isolated per-extension message buses, async sendMessage reply correlation, _locales i18n loading, MV3 dynamic DNR rules, and cos-ext-*.local tab interception.
+- Hardened security across browsing tabs, extension file access, localhost AI bridge authentication, HTTPS/modern TLS, APK signature verification, DNS caching, backups, and document exports.
+- Added 6 new Help Center guides (62 guides total).

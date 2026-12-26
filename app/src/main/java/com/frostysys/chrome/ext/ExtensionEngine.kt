@@ -10,18 +10,18 @@ import com.frostysys.chrome.model.ChromeExtension
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
-import java.io.File
 import java.io.FileInputStream
 import java.util.Locale
 
 /**
  * Runtime engine for executing Chrome, Edge, Opera, and Firefox WebExtensions inside Android WebView:
  *  - Byte-0 HTML injection of chrome.* / browser.* API shim & responsive viewport before ANY extension script runs
- *  - Firefox vs Chromium identity spoofing based on extension source
- *  - Synthetic background HTML harness for MV2 scripts & MV3 service workers (including ES modules)
- *  - Match-pattern evaluation (<all_urls>, scheme/host/path globs) & SPA re-injection
- *  - Built-in YouTube AdBlock & SponsorBlock runtime helpers when matching extensions are installed
- *  - Store helper scripts for Chrome Web Store, Firefox Add-ons, Edge Add-ons, and Opera Add-ons
+ *  - Per-extension isolated message buses (`window.__cosExtBuses[EXT_ID]`) and async `reqId` reply correlation
+ *  - `web_accessible_resources` enforcement for cross-origin asset requests from browsing tabs
+ *  - `_locales/<lang>/messages.json` i18n loading with placeholder substitution
+ *  - `importScripts()` shim and `onInstalled` lifecycle event dispatch for MV3 service workers
+ *  - Origin-restricted `CosStoreBridge` messaging for Chrome, Firefox, Edge, and Opera stores
+ *  - Narrow `CosExtMsgBridge` messaging for content scripts (zero SSRF / install / tabs leaks on untrusted tabs)
  */
 object ExtensionEngine {
     const val EXT_ORIGIN_SCHEME = "https"
@@ -36,28 +36,46 @@ object ExtensionEngine {
         return url.startsWith(baseOriginFor(extId), ignoreCase = true)
     }
 
+    /** Extracts extension ID if `url` targets `https://cos-ext-<id>.local/...`, else null. */
+    fun extractExtensionIdFromVirtualUrl(url: String?): String? {
+        if (url.isNullOrBlank()) return null
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return null
+        if (!uri.scheme.equals(EXT_ORIGIN_SCHEME, ignoreCase = true)) return null
+        val host = uri.host?.lowercase(Locale.US).orEmpty()
+        if (!host.startsWith(EXT_ORIGIN_HOST_PREFIX) || !host.endsWith(EXT_ORIGIN_HOST_SUFFIX)) return null
+        val id = host.removePrefix(EXT_ORIGIN_HOST_PREFIX).removeSuffix(EXT_ORIGIN_HOST_SUFFIX)
+        return id.takeIf { it.isNotBlank() && it.matches(Regex("^[a-z0-9_-]{1,48}$")) }
+    }
+
     /**
      * Intercept requests targeting an extension's local virtual origin and stream safely from disk.
-     * For HTML documents, injects the responsive viewport meta tag, clean base styling, and the
-     * full chrome.* / browser.* API shim at byte-0 BEFORE any extension <script> runs!
+     * When [enforceWebAccessible] is true (e.g., requests originating from untrusted web tabs),
+     * only assets declared in manifest.json `web_accessible_resources` are served.
      */
     fun interceptExtensionResource(
         ctx: Context,
         extId: String,
         uri: Uri,
         extObj: ChromeExtension? = null,
-        activeUrl: String = ""
+        activeUrl: String = "",
+        enforceWebAccessible: Boolean = false
     ): WebResourceResponse? {
-        val extDir = ExtensionStore.extensionDir(ctx, extId)
         val rawPath = uri.path.orEmpty().trimStart('/').ifBlank { return null }
         val ext = extObj ?: ExtensionStore.get(ctx, extId)
 
+        if (enforceWebAccessible) {
+            if (!ExtensionStore.isWebAccessibleResource(ctx, extId, rawPath)) {
+                return WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", emptyMap(), "".byteInputStream())
+            }
+        }
+
         // Synthetic background harness HTML for MV2 background.scripts & MV3 service_worker
-        if (rawPath == "__cos_background__.html" && ext != null) {
+        if (!enforceWebAccessible && rawPath == "__cos_background__.html" && ext != null) {
             val shim = buildChromeApiShimJs(ctx, ext, activeUrl, contextKind = "background")
             val scriptTags = buildString {
                 for (bgRel in ext.backgroundScripts) {
-                    val safe = "/" + bgRel.trimStart('/')
+                    val safe = "/" + bgRel.replace('\\', '/').trimStart('/')
+                    if (safe.contains("..") || safe.contains('"')) continue
                     if (ext.backgroundIsModule) {
                         append("<script type=\"module\" src=\"$safe\"></script>\n")
                     } else {
@@ -65,11 +83,38 @@ object ExtensionEngine {
                     }
                 }
             }
+            val extIdQ = JSONObject.quote(ext.id)
             val html = """
                 <!DOCTYPE html><html><head><meta charset="utf-8">
                 <script>$shim</script>
+                <script>
+                  window.importScripts = window.importScripts || function() {
+                    for (var i = 0; i < arguments.length; i++) {
+                      try {
+                        var u = String(arguments[i] || '');
+                        if (!/^https?:\/\//i.test(u) && u.charAt(0) !== '/') u = '/' + u;
+                        var xhr = new XMLHttpRequest();
+                        xhr.open('GET', u, false);
+                        xhr.send(null);
+                        if (xhr.status >= 200 && xhr.status < 300 && xhr.responseText) {
+                          (0, eval)(xhr.responseText);
+                        }
+                      } catch(e) { console.warn('[COS importScripts]', arguments[i], e); }
+                    }
+                  };
+                </script>
                 </head><body>
                 $scriptTags
+                <script>
+                  setTimeout(function(){
+                    try {
+                      if (window.__cosDispatchLifecycle) {
+                        window.__cosDispatchLifecycle($extIdQ, 'onInstalled', { reason: 'install' });
+                        window.__cosDispatchLifecycle($extIdQ, 'onStartup', {});
+                      }
+                    } catch(e){}
+                  }, 120);
+                </script>
                 </body></html>
             """.trimIndent()
             return WebResourceResponse(
@@ -77,24 +122,24 @@ object ExtensionEngine {
                 "utf-8",
                 200,
                 "OK",
-                mapOf("Access-Control-Allow-Origin" to "*", "Cache-Control" to "no-cache"),
+                mapOf("Cache-Control" to "no-cache"),
                 ByteArrayInputStream(html.toByteArray(Charsets.UTF_8))
             )
         }
 
-        val target = File(extDir, rawPath)
-        val canonicalRoot = extDir.canonicalPath + File.separator
-        if (!target.canonicalPath.startsWith(canonicalRoot) || !target.isFile) {
+        val target = ExtensionStore.resolveSafeExtensionFile(ctx, extId, rawPath)
+        if (target == null || !target.isFile) {
             return WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(), "".byteInputStream())
         }
         val extName = target.extension.lowercase(Locale.US)
-        val headers = mapOf(
-            "Access-Control-Allow-Origin" to "*",
-            "Cache-Control" to "no-cache"
-        )
+        val headers = if (enforceWebAccessible) {
+            mapOf("Access-Control-Allow-Origin" to "*", "Cache-Control" to "no-cache")
+        } else {
+            mapOf("Cache-Control" to "no-cache")
+        }
 
         // Byte-0 HTML injection prevents blank popups/options caused by async evaluateJavascript timing!
-        if ((extName == "html" || extName == "htm") && ext != null) {
+        if (!enforceWebAccessible && (extName == "html" || extName == "htm") && ext != null) {
             val originalHtml = runCatching { target.readText(Charsets.UTF_8) }.getOrNull()
             if (originalHtml != null) {
                 val contextKind = if (rawPath == ext.backgroundPage.trimStart('/')) "background" else "popup"
@@ -181,6 +226,37 @@ object ExtensionEngine {
         return pathRegex.matches(path) || (pPath == "/*" && path.isEmpty())
     }
 
+    /** Builds a combined bundle for `document_start` scripts suitable for `WebViewCompat.addDocumentStartJavaScript`. */
+    fun buildDocumentStartBundleForUrl(ctx: Context, url: String): String? {
+        if (!ChromePrefs.isExtensionsEnabled(ctx)) return null
+        if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return null
+        val enabled = ExtensionStore.list(ctx).filter { it.enabled }
+        if (enabled.isEmpty()) return null
+        val sb = StringBuilder()
+        for (ext in enabled) {
+            val matching = ext.contentScripts.filter { cs ->
+                cs.runAt == "document_start" &&
+                    cs.matches.any { matchesPattern(url, it) } &&
+                    cs.excludeMatches.none { matchesPattern(url, it) }
+            }
+            if (matching.isEmpty()) continue
+            sb.append(buildChromeApiShimJs(ctx, ext, url, contextKind = "content")).append('\n')
+            for (cs in matching) {
+                for (jsRel in cs.jsFiles) {
+                    val f = ExtensionStore.resolveSafeExtensionFile(ctx, ext.id, jsRel) ?: continue
+                    if (!f.isFile) continue
+                    val jsText = runCatching { f.readText(Charsets.UTF_8) }.getOrNull() ?: continue
+                    val guardKey = JSONObject.quote("__cosRan_${ext.id}_${jsRel.hashCode()}_${url.substringBefore('#')}")
+                    val warnTag = JSONObject.quote("[COS Ext ${ext.id}]")
+                    sb.append("(function(){try{if(window[$guardKey])return;window[$guardKey]=true;\n")
+                        .append(jsText)
+                        .append("\n}catch(err){console.warn($warnTag,err);}})();\n")
+                }
+            }
+        }
+        return sb.toString().takeIf { it.isNotBlank() }
+    }
+
     /** Inject matching enabled extensions' CSS & JS content scripts into the active WebView. */
     fun injectContentScripts(ctx: Context, webView: WebView?, url: String, runAtPhase: String) {
         if (webView == null || !ChromePrefs.isExtensionsEnabled(ctx)) return
@@ -188,7 +264,6 @@ object ExtensionEngine {
         val enabled = ExtensionStore.list(ctx).filter { it.enabled }
         if (enabled.isEmpty()) return
 
-        // Ensure persistent background hosts are running for messaging
         ExtensionBackgroundHost.ensureAllRunning(ctx)
 
         for (ext in enabled) {
@@ -203,13 +278,12 @@ object ExtensionEngine {
             }
             if (matching.isEmpty()) continue
 
-            val extDir = ExtensionStore.extensionDir(ctx, ext.id)
             val shim = buildChromeApiShimJs(ctx, ext, url, contextKind = "content")
             webView.evaluateJavascript(shim, null)
 
             for (cs in matching) {
                 for (cssRel in cs.cssFiles) {
-                    val cssFile = File(extDir, cssRel)
+                    val cssFile = ExtensionStore.resolveSafeExtensionFile(ctx, ext.id, cssRel) ?: continue
                     if (!cssFile.isFile) continue
                     val cssText = runCatching { cssFile.readText(Charsets.UTF_8) }.getOrNull() ?: continue
                     val cssQuoted = JSONObject.quote(cssText)
@@ -220,11 +294,12 @@ object ExtensionEngine {
                     )
                 }
                 for (jsRel in cs.jsFiles) {
-                    val jsFile = File(extDir, jsRel)
+                    val jsFile = ExtensionStore.resolveSafeExtensionFile(ctx, ext.id, jsRel) ?: continue
                     if (!jsFile.isFile) continue
                     val jsText = runCatching { jsFile.readText(Charsets.UTF_8) }.getOrNull() ?: continue
                     val guardKey = JSONObject.quote("__cosRan_${ext.id}_${jsRel.hashCode()}_${url.substringBefore('#')}")
-                    val wrapped = "(function(){try{if(window[$guardKey])return;window[$guardKey]=true;\n$jsText\n}catch(err){console.warn('[COS Ext ${ext.id}]',err);}})();"
+                    val warnTag = JSONObject.quote("[COS Ext ${ext.id}]")
+                    val wrapped = "(function(){try{if(window[$guardKey])return;window[$guardKey]=true;\n$jsText\n}catch(err){console.warn($warnTag,err);}})();"
                     webView.evaluateJavascript(wrapped, null)
                 }
             }
@@ -237,7 +312,6 @@ object ExtensionEngine {
         }
     }
 
-    /** Boosts installed adblockers (uBlock Origin, AdGuard, AdBlock) on YouTube mobile & desktop players. */
     private fun injectYouTubeAdBlockBoost(webView: WebView) {
         val js = """
             (function(){
@@ -276,7 +350,6 @@ object ExtensionEngine {
         webView.evaluateJavascript(js, null)
     }
 
-    /** Boosts SponsorBlock on YouTube using the native CORS-bypassing fetch proxy. */
     private fun injectYouTubeSponsorBlockBoost(webView: WebView) {
         val js = """
             (function(){
@@ -299,12 +372,7 @@ object ExtensionEngine {
                 segments = [];
                 var api = 'https://sponsor.ajay.app/api/skipSegments?videoID=' + encodeURIComponent(vid) + '&categories=' + encodeURIComponent('["sponsor","selfpromo","interaction","intro","outro"]');
                 try {
-                  if (window.CosExtBridge && CosExtBridge.nativeFetch) {
-                    var res = JSON.parse(CosExtBridge.nativeFetch(api, 'GET', '', 'application/json'));
-                    if (res && res.ok && res.body) segments = JSON.parse(res.body) || [];
-                  } else {
-                    fetch(api).then(r => r.ok ? r.json() : []).then(d => { segments = d || []; }).catch(()=>{});
-                  }
+                  fetch(api).then(function(r){ return r.ok ? r.json() : []; }).then(function(d){ segments = d || []; }).catch(function(){});
                 } catch(e){}
               }
               function showSkipToast(label) {
@@ -339,7 +407,6 @@ object ExtensionEngine {
         webView.evaluateJavascript(js, null)
     }
 
-    /** Backwards-compatible alias for Chrome Web Store + Firefox/Edge/Opera store helpers. */
     fun injectChromeWebStoreHelper(webView: WebView?, url: String) = injectStoreHelper(webView, url)
 
     fun injectStoreHelper(webView: WebView?, url: String) {
@@ -367,11 +434,9 @@ object ExtensionEngine {
                 }
                 function triggerInstall(id, btn) {
                   if (!id) return;
-                  if (btn) { btn.textContent = 'Installing…'; btn.disabled = true; }
-                  if (window.CosExtBridge && CosExtBridge.installFromStore) {
-                    CosExtBridge.installFromStore(id);
-                  } else if (window.CosExtBridge && CosExtBridge.installFromStoreUrl) {
-                    CosExtBridge.installFromStoreUrl(location.href);
+                  if (btn) { btn.textContent = 'Confirming…'; }
+                  if (window.CosStoreBridge && CosStoreBridge.postMessage) {
+                    CosStoreBridge.postMessage(JSON.stringify({ action: 'install_id', id: id, url: location.href }));
                   }
                 }
                 function patchCwsUi() {
@@ -451,9 +516,9 @@ object ExtensionEngine {
                   return /\/(?:firefox|android)\/addon\/[^\/?#]+/i.test(location.href);
                 }
                 function triggerAmoInstall(targetUrl, btn) {
-                  if (btn) { btn.textContent = 'Installing…'; btn.disabled = true; }
-                  if (window.CosExtBridge && CosExtBridge.installFromStoreUrl) {
-                    CosExtBridge.installFromStoreUrl(targetUrl || location.href);
+                  if (btn) { btn.textContent = 'Confirming…'; }
+                  if (window.CosStoreBridge && CosStoreBridge.postMessage) {
+                    CosStoreBridge.postMessage(JSON.stringify({ action: 'install_url', url: targetUrl || location.href }));
                   }
                 }
                 function patchAmoUi() {
@@ -516,8 +581,8 @@ object ExtensionEngine {
                   if (label === 'get' || label === 'add extension' || label === 'add to steroids') {
                     ev.preventDefault();
                     ev.stopPropagation();
-                    if (window.CosExtBridge && CosExtBridge.installFromStoreUrl) {
-                      CosExtBridge.installFromStoreUrl(location.href);
+                    if (window.CosStoreBridge && CosStoreBridge.postMessage) {
+                      CosStoreBridge.postMessage(JSON.stringify({ action: 'install_url', url: location.href }));
                     }
                   }
                 }, true);
@@ -560,8 +625,8 @@ object ExtensionEngine {
                     if (href.indexOf('/extensions/download/') !== -1 || label.indexOf('add to opera') !== -1 || label.indexOf('add to steroids') !== -1) {
                       ev.preventDefault();
                       ev.stopPropagation();
-                      if (window.CosExtBridge && CosExtBridge.installFromStoreUrl) {
-                        CosExtBridge.installFromStoreUrl(href.indexOf('/extensions/download/') !== -1 ? el.href : location.href);
+                      if (window.CosStoreBridge && CosStoreBridge.postMessage) {
+                        CosStoreBridge.postMessage(JSON.stringify({ action: 'install_url', url: href.indexOf('/extensions/download/') !== -1 ? el.href : location.href }));
                       }
                     }
                   }, true);
@@ -576,7 +641,11 @@ object ExtensionEngine {
 
     /**
      * Builds the JavaScript `window.chrome` / `window.browser` shim exposing MV2/MV3
-     * and Firefox WebExtension APIs, adapting browser identity based on extension source.
+     * and Firefox WebExtension APIs with:
+     *  - Per-extension isolated message bus (`window.__cosExtBuses[EXT_ID]`)
+     *  - Async `reqId` reply correlation (Promise + callback, 10s timeout)
+     *  - `_locales/<lang>/messages.json` i18n substitution
+     *  - Safe `JSON.parse(quoted)` data embedding
      */
     fun buildChromeApiShimJs(
         ctx: Context,
@@ -584,9 +653,10 @@ object ExtensionEngine {
         activeUrl: String,
         contextKind: String = "content"
     ): String {
-        val localData = ExtensionStore.getStorageJson(ctx, ext.id, "local").toString()
-        val syncData = ExtensionStore.getStorageJson(ctx, ext.id, "sync").toString()
-        val sessionData = ExtensionStore.getStorageJson(ctx, ext.id, "session").toString()
+        val localJsonQ = JSONObject.quote(ExtensionStore.getStorageJson(ctx, ext.id, "local").toString())
+        val syncJsonQ = JSONObject.quote(ExtensionStore.getStorageJson(ctx, ext.id, "sync").toString())
+        val sessionJsonQ = JSONObject.quote(ExtensionStore.getStorageJson(ctx, ext.id, "session").toString())
+        val i18nJsonQ = JSONObject.quote(ExtensionStore.loadMessagesJson(ctx, ext.id).toString())
         val isFirefox = ext.source.equals("amo", ignoreCase = true)
         val extIdQ = JSONObject.quote(ext.id)
         val extNameQ = JSONObject.quote(ext.name)
@@ -594,36 +664,64 @@ object ExtensionEngine {
         val baseQ = JSONObject.quote(baseOriginFor(ext.id) + "/")
         val urlQ = JSONObject.quote(activeUrl)
         val ctxQ = JSONObject.quote(contextKind)
-        val permsQ = JSONArray(ext.permissions).toString()
-        val hostsQ = JSONArray(ext.hostPermissions).toString()
-        val safeKey = ext.id.replace(Regex("[^a-zA-Z0-9]"), "_")
-        val browserName = if (isFirefox) "Firefox" else "Chrome"
-        val browserVendor = if (isFirefox) "Mozilla" else "Google"
+        val permsQ = JSONObject.quote(JSONArray(ext.permissions).toString())
+        val hostsQ = JSONObject.quote(JSONArray(ext.hostPermissions).toString())
+        val browserNameQ = JSONObject.quote(if (isFirefox) "Firefox" else "Chrome")
+        val browserVendorQ = JSONObject.quote(if (isFirefox) "Mozilla" else "Google")
 
         return """
             (function(){
-              if (window.__cosExtShimLoaded_$safeKey) return;
-              window.__cosExtShimLoaded_$safeKey = true;
               const EXT_ID = $extIdQ;
               const BASE_URL = $baseQ;
               const CTX_KIND = $ctxQ;
               const IS_FIREFOX = $isFirefox;
+              const ACTIVE_URL = $urlQ;
+
+              window.__cosExtBuses = window.__cosExtBuses || {};
+              window.__cosExtPending = window.__cosExtPending || {};
+              if (window.__cosExtBuses[EXT_ID]) return;
+
+              const pending = window.__cosExtPending[EXT_ID] = {};
+              let reqCounter = 0;
+
+              function nextReqId() {
+                reqCounter += 1;
+                return EXT_ID + ':' + CTX_KIND + ':' + Date.now() + ':' + reqCounter;
+              }
+
+              function postContentMsg(payload) {
+                try {
+                  if (window.CosExtMsgBridge && CosExtMsgBridge.postMessage) {
+                    CosExtMsgBridge.postMessage(JSON.stringify(Object.assign({ extId: EXT_ID }, payload)));
+                    return true;
+                  }
+                } catch(e){}
+                return false;
+              }
+
               const MANIFEST = {
                 name: $extNameQ,
                 version: $extVerQ,
                 manifest_version: ${ext.manifestVersion},
-                permissions: $permsQ,
-                host_permissions: $hostsQ
+                permissions: JSON.parse($permsQ),
+                host_permissions: JSON.parse($hostsQ)
               };
+              const I18N_MESSAGES = JSON.parse($i18nJsonQ);
               const memStorage = {
-                local: $localData,
-                sync: $syncData,
-                session: $sessionData,
+                local: JSON.parse($localJsonQ),
+                sync: JSON.parse($syncJsonQ),
+                session: JSON.parse($sessionJsonQ),
                 managed: {}
               };
+
               const msgListeners = [];
               const storageListeners = [];
               const connectListeners = [];
+              const installedListeners = [];
+              const startupListeners = [];
+              const tabUpdatedListeners = [];
+              const tabActivatedListeners = [];
+              const tabCreatedListeners = [];
 
               function makeEvent(list) {
                 const arr = list || [];
@@ -633,6 +731,127 @@ object ExtensionEngine {
                   hasListener: (fn) => arr.includes(fn),
                   hasListeners: () => arr.length > 0
                 };
+              }
+
+              function dispatchIncoming(msg, src, reqId) {
+                let replied = false;
+                const sendResponse = function(reply) {
+                  if (replied) return;
+                  replied = true;
+                  if (!reqId) return;
+                  const replyStr = JSON.stringify(reply === undefined ? null : reply);
+                  try {
+                    if (window.CosExtBridge && CosExtBridge.replyRuntimeMessage) {
+                      CosExtBridge.replyRuntimeMessage(EXT_ID, reqId, replyStr);
+                    } else {
+                      postContentMsg({ type: 'runtime_reply', reqId: reqId, replyJson: replyStr });
+                    }
+                  } catch(e){}
+                };
+                const sender = { id: EXT_ID, url: src || location.href, tab: { id: 1, url: ACTIVE_URL } };
+                for (let i = 0; i < msgListeners.length; i++) {
+                  try {
+                    const ret = msgListeners[i](msg, sender, sendResponse);
+                    if (ret && typeof ret.then === 'function') {
+                      ret.then(sendResponse, () => sendResponse(undefined));
+                    }
+                  } catch(e){}
+                }
+              }
+
+              function resolvePending(reqId, reply) {
+                const entry = pending[reqId];
+                if (!entry) return;
+                delete pending[reqId];
+                clearTimeout(entry.timer);
+                if (typeof entry.cb === 'function') {
+                  try { entry.cb(reply); } catch(e){}
+                }
+                entry.resolve(reply);
+              }
+
+              window.__cosExtBuses[EXT_ID] = {
+                onMessage: dispatchIncoming,
+                onReply: resolvePending,
+                onStorageChanged: function(area, changes) {
+                  if (memStorage[area] && changes) {
+                    Object.keys(changes).forEach(k => {
+                      if (changes[k] && 'newValue' in changes[k]) memStorage[area][k] = changes[k].newValue;
+                      else delete memStorage[area][k];
+                    });
+                  }
+                  storageListeners.forEach(fn => { try { fn(changes || {}, area || 'local'); } catch(e){} });
+                },
+                onLifecycle: function(evName, detail) {
+                  const list = evName === 'onInstalled' ? installedListeners : (evName === 'onStartup' ? startupListeners : []);
+                  list.forEach(fn => { try { fn(detail || {}); } catch(e){} });
+                },
+                onTabEvent: function(evName, tabInfo) {
+                  if (evName === 'onUpdated') tabUpdatedListeners.forEach(fn => { try { fn(tabInfo.id || 1, { status: 'complete', url: tabInfo.url }, tabInfo); } catch(e){} });
+                  else if (evName === 'onActivated') tabActivatedListeners.forEach(fn => { try { fn({ tabId: tabInfo.id || 1, windowId: 1 }); } catch(e){} });
+                  else if (evName === 'onCreated') tabCreatedListeners.forEach(fn => { try { fn(tabInfo); } catch(e){} });
+                }
+              };
+
+              // Global fan-out dispatchers that safely target the specific extension bus by ID
+              if (!window.__cosExtGlobalDispatchers) {
+                window.__cosExtGlobalDispatchers = true;
+                window.__cosDispatchExtMessage = function(extId, msg, src, reqId) {
+                  const bus = window.__cosExtBuses && window.__cosExtBuses[extId];
+                  if (bus) bus.onMessage(msg, src, reqId || '');
+                };
+                window.__cosResolveExtReply = function(extId, reqId, reply) {
+                  const bus = window.__cosExtBuses && window.__cosExtBuses[extId];
+                  if (bus) bus.onReply(reqId, reply);
+                };
+                window.__cosDispatchStorageChanged = function(extId, area, changes) {
+                  const bus = window.__cosExtBuses && window.__cosExtBuses[extId];
+                  if (bus) bus.onStorageChanged(area, changes);
+                };
+                window.__cosDispatchLifecycle = function(extId, evName, detail) {
+                  const bus = window.__cosExtBuses && window.__cosExtBuses[extId];
+                  if (bus) bus.onLifecycle(evName, detail);
+                };
+                window.__cosDispatchTabEvent = function(extId, evName, tabInfo) {
+                  const bus = window.__cosExtBuses && window.__cosExtBuses[extId];
+                  if (bus) bus.onTabEvent(evName, tabInfo);
+                };
+              }
+
+              function sendWithReply(msg, cb, targetTabOnly) {
+                const reqId = nextReqId();
+                const msgStr = JSON.stringify(msg === undefined ? null : msg);
+                return new Promise((resolve) => {
+                  const timer = setTimeout(() => {
+                    if (pending[reqId]) {
+                      delete pending[reqId];
+                      if (typeof cb === 'function') { try { cb(undefined); } catch(e){} }
+                      resolve(undefined);
+                    }
+                  }, 10000);
+                  pending[reqId] = { resolve, cb, timer };
+                  // Also check local listeners in same context
+                  const sender = { id: EXT_ID, url: location.href, tab: { id: 1, url: ACTIVE_URL } };
+                  msgListeners.forEach(fn => {
+                    try {
+                      const r = fn(msg, sender, (reply) => resolvePending(reqId, reply));
+                      if (r && typeof r.then === 'function') r.then((reply) => resolvePending(reqId, reply));
+                    } catch(e){}
+                  });
+                  try {
+                    if (window.CosExtBridge) {
+                      if (targetTabOnly && CosExtBridge.sendMessageToActiveTabWithReply) {
+                        CosExtBridge.sendMessageToActiveTabWithReply(EXT_ID, msgStr, reqId);
+                      } else if (CosExtBridge.routeRuntimeMessageWithId) {
+                        CosExtBridge.routeRuntimeMessageWithId(EXT_ID, msgStr, CTX_KIND, reqId);
+                      } else if (CosExtBridge.routeRuntimeMessage) {
+                        CosExtBridge.routeRuntimeMessage(EXT_ID, msgStr, CTX_KIND);
+                      }
+                    } else {
+                      postContentMsg({ type: 'runtime_msg', msgJson: msgStr, reqId: reqId });
+                    }
+                  } catch(e){}
+                });
               }
 
               function makeStorageArea(area) {
@@ -657,9 +876,12 @@ object ExtensionEngine {
                       store[k] = items[k];
                     });
                     if (area !== 'managed') {
+                      const itemsStr = JSON.stringify(items || {});
                       try {
                         if (window.CosExtBridge && CosExtBridge.storageSet) {
-                          CosExtBridge.storageSet(EXT_ID, area, JSON.stringify(items || {}));
+                          CosExtBridge.storageSet(EXT_ID, area, itemsStr);
+                        } else {
+                          postContentMsg({ type: 'storage_set', area: area, itemsJson: itemsStr });
                         }
                       } catch(e){}
                     }
@@ -672,9 +894,12 @@ object ExtensionEngine {
                     const store = memStorage[area] || {};
                     arr.forEach(k => delete store[k]);
                     if (area !== 'managed') {
+                      const keysStr = JSON.stringify(arr);
                       try {
                         if (window.CosExtBridge && CosExtBridge.storageRemove) {
-                          CosExtBridge.storageRemove(EXT_ID, area, JSON.stringify(arr));
+                          CosExtBridge.storageRemove(EXT_ID, area, keysStr);
+                        } else {
+                          postContentMsg({ type: 'storage_remove', area: area, keysJson: keysStr });
                         }
                       } catch(e){}
                     }
@@ -701,21 +926,36 @@ object ExtensionEngine {
                 };
               }
 
-              // Smart CORS-bypassing fetch wrapper inside popup/background extension contexts
-              if (CTX_KIND !== 'content' && window.CosExtBridge && CosExtBridge.nativeFetch && !window.__cosFetchPatched) {
+              // Enhanced CORS-bypassing fetch wrapper inside privileged popup/background contexts ONLY
+              if (CTX_KIND !== 'content' && window.CosExtBridge && (CosExtBridge.nativeFetchWithHeaders || CosExtBridge.nativeFetch) && !window.__cosFetchPatched) {
                 window.__cosFetchPatched = true;
                 const origFetch = window.fetch.bind(window);
                 window.fetch = function(input, init) {
                   try {
                     const url = typeof input === 'string' ? input : (input && input.url) || '';
                     if (/^https?:\/\//i.test(url) && !url.startsWith(BASE_URL)) {
-                      const method = (init && init.method) || 'GET';
+                      const method = (init && init.method) || (input && input.method) || 'GET';
+                      const reqHeaders = {};
+                      if (init && init.headers) {
+                        if (typeof Headers !== 'undefined' && init.headers instanceof Headers) {
+                          init.headers.forEach((v, k) => { reqHeaders[k] = v; });
+                        } else if (Array.isArray(init.headers)) {
+                          init.headers.forEach(pair => { if (pair && pair.length >= 2) reqHeaders[pair[0]] = pair[1]; });
+                        } else if (typeof init.headers === 'object') {
+                          Object.assign(reqHeaders, init.headers);
+                        }
+                      }
                       const body = (init && typeof init.body === 'string') ? init.body : '';
-                      const raw = CosExtBridge.nativeFetch(url, method, body, 'application/json');
+                      const contentType = reqHeaders['Content-Type'] || reqHeaders['content-type'] || 'application/json';
+                      const raw = CosExtBridge.nativeFetchWithHeaders
+                        ? CosExtBridge.nativeFetchWithHeaders(url, method, JSON.stringify(reqHeaders), body, contentType)
+                        : CosExtBridge.nativeFetch(url, method, body, contentType);
                       const parsed = JSON.parse(raw || '{}');
+                      const respHeaders = parsed.headers || { 'Content-Type': parsed.contentType || 'text/plain' };
                       return Promise.resolve(new Response(parsed.body || '', {
                         status: parsed.status || 200,
-                        headers: { 'Content-Type': parsed.contentType || 'application/json' }
+                        statusText: parsed.statusText || '',
+                        headers: respHeaders
                       }));
                     }
                   } catch(e){}
@@ -723,14 +963,39 @@ object ExtensionEngine {
                 };
               }
 
-              const c = window.chrome = window.chrome || {};
+              function lookupI18n(key, subs) {
+                if (!key) return '';
+                let entry = I18N_MESSAGES[key];
+                if (!entry) {
+                  const low = String(key).toLowerCase();
+                  const foundKey = Object.keys(I18N_MESSAGES).find(k => k.toLowerCase() === low);
+                  if (foundKey) entry = I18N_MESSAGES[foundKey];
+                }
+                if (!entry || typeof entry.message !== 'string') return key;
+                let msg = entry.message;
+                const arr = Array.isArray(subs) ? subs : (subs !== undefined ? [subs] : []);
+                if (entry.placeholders && typeof entry.placeholders === 'object') {
+                  Object.keys(entry.placeholders).forEach(phName => {
+                    const ph = entry.placeholders[phName];
+                    let val = ph && ph.content ? String(ph.content) : '';
+                    val = val.replace(/\$(\d+)/g, (_, idx) => arr[parseInt(idx, 10) - 1] !== undefined ? String(arr[parseInt(idx, 10) - 1]) : '');
+                    msg = msg.replace(new RegExp('\\$' + phName + '\\$', 'gi'), val);
+                  });
+                }
+                msg = msg.replace(/\$(\d+)/g, (_, idx) => arr[parseInt(idx, 10) - 1] !== undefined ? String(arr[parseInt(idx, 10) - 1]) : '');
+                return msg;
+              }
+
+              // Avoid clobbering another extension's window.chrome namespace when multiple content scripts coexist
+              const c = (CTX_KIND === 'content') ? {} : (window.chrome = window.chrome || {});
+
               c.runtime = Object.assign(c.runtime || {}, {
                 id: EXT_ID,
                 lastError: null,
                 getManifest: () => MANIFEST,
                 getURL: (p) => BASE_URL + String(p || '').replace(/^\/+/, ''),
                 getBrowserInfo: (cb) => {
-                  const info = { name: '$browserName', vendor: '$browserVendor', version: '134.0', buildID: '20261226' };
+                  const info = { name: $browserNameQ, vendor: $browserVendorQ, version: '134.0', buildID: '20261226' };
                   if (typeof cb === 'function') cb(info);
                   return Promise.resolve(info);
                 },
@@ -745,25 +1010,20 @@ object ExtensionEngine {
                 },
                 setUninstallURL: () => Promise.resolve(),
                 connect: (connectInfo) => {
+                  const portMsgListeners = [];
                   const port = {
                     name: (connectInfo && connectInfo.name) || '',
-                    postMessage: (m) => {
-                      try {
-                        if (window.CosExtBridge && CosExtBridge.routeRuntimeMessage) {
-                          CosExtBridge.routeRuntimeMessage(EXT_ID, JSON.stringify(m || {}), CTX_KIND);
-                        }
-                      } catch(e){}
-                    },
+                    postMessage: (m) => { sendWithReply({ __cosPortName: (connectInfo && connectInfo.name) || '', data: m }, null, false); },
                     disconnect: () => {},
-                    onMessage: makeEvent([]),
+                    onMessage: makeEvent(portMsgListeners),
                     onDisconnect: makeEvent([])
                   };
                   return port;
                 },
                 onConnect: makeEvent(connectListeners),
                 onMessage: makeEvent(msgListeners),
-                onInstalled: makeEvent([]),
-                onStartup: makeEvent([]),
+                onInstalled: makeEvent(installedListeners),
+                onStartup: makeEvent(startupListeners),
                 onSuspend: makeEvent([]),
                 onUpdateAvailable: makeEvent([]),
                 openOptionsPage: () => {
@@ -774,20 +1034,7 @@ object ExtensionEngine {
                   const hasExtId = typeof extOrMsg === 'string' && maybeCb !== undefined;
                   const msg = hasExtId ? msgOrCb : extOrMsg;
                   const cb = hasExtId ? maybeCb : (typeof msgOrCb === 'function' ? msgOrCb : null);
-                  let resp = null;
-                  const sender = { id: EXT_ID, url: location.href, tab: { id: 1, url: $urlQ } };
-                  msgListeners.forEach(fn => {
-                    try { fn(msg, sender, (r) => { resp = r; }); } catch(e){}
-                  });
-                  try {
-                    if (window.CosExtBridge && CosExtBridge.routeRuntimeMessage) {
-                      CosExtBridge.routeRuntimeMessage(EXT_ID, JSON.stringify(msg || {}), CTX_KIND);
-                    } else if (window.CosExtBridge && CosExtBridge.sendMessageToActiveTab) {
-                      CosExtBridge.sendMessageToActiveTab(EXT_ID, JSON.stringify(msg || {}));
-                    }
-                  } catch(e){}
-                  if (typeof cb === 'function') setTimeout(() => cb(resp), 0);
-                  return Promise.resolve(resp);
+                  return sendWithReply(msg, cb, false);
                 }
               });
 
@@ -809,25 +1056,26 @@ object ExtensionEngine {
 
               c.tabs = Object.assign(c.tabs || {}, {
                 query: function(queryInfo, cb) {
-                  let tabs = [{ id: 1, index: 0, windowId: 1, active: true, highlighted: true, currentWindow: true, url: $urlQ, title: document.title || '', status: 'complete' }];
+                  let tabs = [{ id: 1, index: 0, windowId: 1, active: true, highlighted: true, currentWindow: true, url: ACTIVE_URL, title: document.title || '', status: 'complete' }];
                   try {
                     if (window.CosExtBridge && CosExtBridge.queryTabsJson) {
                       const raw = CosExtBridge.queryTabsJson();
                       if (raw) tabs = JSON.parse(raw);
                     }
                   } catch(e){}
+                  if (queryInfo && queryInfo.active) tabs = tabs.filter(t => t.active);
                   if (typeof cb === 'function') setTimeout(() => cb(tabs), 0);
                   return Promise.resolve(tabs);
                 },
                 get: function(tabId, cb) {
                   return c.tabs.query({}, (tabs) => {
-                    const found = tabs.find(t => t.id === tabId) || tabs[0] || { id: 1, url: $urlQ, active: true };
+                    const found = tabs.find(t => t.id === tabId) || tabs[0] || { id: 1, url: ACTIVE_URL, active: true };
                     if (typeof cb === 'function') cb(found);
                   });
                 },
                 getCurrent: function(cb) {
                   return c.tabs.query({ active: true }, (tabs) => {
-                    const t = tabs[0] || { id: 1, url: $urlQ, active: true };
+                    const t = tabs[0] || { id: 1, url: ACTIVE_URL, active: true };
                     if (typeof cb === 'function') cb(t);
                   });
                 },
@@ -841,8 +1089,8 @@ object ExtensionEngine {
                 update: function(tabId, props, cb) {
                   const u = props && props.url;
                   if (u && window.CosExtBridge && CosExtBridge.navigateActiveTab) CosExtBridge.navigateActiveTab(u);
-                  if (typeof cb === 'function') cb({ id: tabId || 1, url: u || $urlQ });
-                  return Promise.resolve({ id: tabId || 1, url: u || $urlQ });
+                  if (typeof cb === 'function') cb({ id: tabId || 1, url: u || ACTIVE_URL });
+                  return Promise.resolve({ id: tabId || 1, url: u || ACTIVE_URL });
                 },
                 remove: (tabIds, cb) => { if (cb) cb(); return Promise.resolve(); },
                 reload: (tabId, props, cb) => {
@@ -850,14 +1098,9 @@ object ExtensionEngine {
                   if (cb) cb();
                   return Promise.resolve();
                 },
-                sendMessage: (tabId, msg, cb) => {
-                  try {
-                    if (window.CosExtBridge && CosExtBridge.sendMessageToActiveTab) {
-                      CosExtBridge.sendMessageToActiveTab(EXT_ID, JSON.stringify(msg || {}));
-                    }
-                  } catch(e){}
-                  if (typeof cb === 'function') setTimeout(() => cb(null), 0);
-                  return Promise.resolve(null);
+                sendMessage: (tabId, msg, optsOrCb, maybeCb) => {
+                  const cb = typeof optsOrCb === 'function' ? optsOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
+                  return sendWithReply(msg, cb, true);
                 },
                 executeScript: (tabId, details, cb) => {
                   const code = details && details.code ? details.code : '';
@@ -881,9 +1124,9 @@ object ExtensionEngine {
                   if (cb) cb();
                   return Promise.resolve();
                 },
-                onCreated: makeEvent([]),
-                onUpdated: makeEvent([]),
-                onActivated: makeEvent([]),
+                onCreated: makeEvent(tabCreatedListeners),
+                onUpdated: makeEvent(tabUpdatedListeners),
+                onActivated: makeEvent(tabActivatedListeners),
                 onRemoved: makeEvent([]),
                 onHighlighted: makeEvent([]),
                 onReplaced: makeEvent([])
@@ -921,10 +1164,30 @@ object ExtensionEngine {
               });
 
               c.declarativeNetRequest = c.declarativeNetRequest || {
-                getDynamicRules: (cb) => { if (cb) cb([]); return Promise.resolve([]); },
+                getDynamicRules: (cb) => {
+                  let rules = [];
+                  try {
+                    if (window.CosExtBridge && CosExtBridge.getDynamicRulesJson) {
+                      rules = JSON.parse(CosExtBridge.getDynamicRulesJson() || '[]');
+                    }
+                  } catch(e){}
+                  if (typeof cb === 'function') cb(rules);
+                  return Promise.resolve(rules);
+                },
                 getSessionRules: (cb) => { if (cb) cb([]); return Promise.resolve([]); },
                 getEnabledRulesets: (cb) => { if (cb) cb([]); return Promise.resolve([]); },
-                updateDynamicRules: () => Promise.resolve(),
+                updateDynamicRules: (opts, cb) => {
+                  try {
+                    if (window.CosExtBridge && CosExtBridge.updateDynamicRules) {
+                      CosExtBridge.updateDynamicRules(
+                        JSON.stringify((opts && opts.removeRuleIds) || []),
+                        JSON.stringify((opts && opts.addRules) || [])
+                      );
+                    }
+                  } catch(e){}
+                  if (typeof cb === 'function') cb();
+                  return Promise.resolve();
+                },
                 updateSessionRules: () => Promise.resolve(),
                 updateEnabledRulesets: () => Promise.resolve(),
                 isRegexSupported: () => Promise.resolve({ isSupported: true }),
@@ -1000,7 +1263,7 @@ object ExtensionEngine {
               };
 
               c.i18n = {
-                getMessage: (k) => k || '',
+                getMessage: lookupI18n,
                 getUILanguage: () => navigator.language || 'en-US',
                 getAcceptLanguages: (cb) => { const l = [navigator.language || 'en-US']; if (cb) cb(l); return Promise.resolve(l); }
               };
@@ -1008,7 +1271,7 @@ object ExtensionEngine {
                 contains: (_, cb) => { if (cb) cb(true); return Promise.resolve(true); },
                 request: (_, cb) => { if (cb) cb(true); return Promise.resolve(true); },
                 remove: (_, cb) => { if (cb) cb(true); return Promise.resolve(true); },
-                getAll: (cb) => { const r = { permissions: MANIFEST.permissions, origins: ['<all_urls>'] }; if (cb) cb(r); return Promise.resolve(r); },
+                getAll: (cb) => { const r = { permissions: MANIFEST.permissions, origins: MANIFEST.host_permissions }; if (cb) cb(r); return Promise.resolve(r); },
                 onAdded: makeEvent([]),
                 onRemoved: makeEvent([])
               };
@@ -1020,18 +1283,13 @@ object ExtensionEngine {
                 c.theme = { getCurrent: () => Promise.resolve({}), onUpdated: makeEvent([]) };
               }
 
-              window.__cosDispatchExtMessage = function(msg, src) {
-                msgListeners.forEach(fn => {
-                  try { fn(msg, { id: EXT_ID, url: src || location.href, tab: { id: 1, url: $urlQ } }, () => {}); } catch(e){}
-                });
-              };
-              window.__cosDispatchStorageChanged = function(area, changes) {
-                if (memStorage[area] && changes) {
-                  Object.keys(changes).forEach(k => { memStorage[area][k] = changes[k].newValue; });
-                }
-                storageListeners.forEach(fn => { try { fn(changes || {}, area || 'local'); } catch(e){} });
-              };
-              window.browser = window.browser || c;
+              // Expose per-extension chrome/browser on window only if not already set by another extension
+              if (CTX_KIND === 'content') {
+                window.chrome = window.chrome || c;
+                window.browser = window.browser || c;
+              } else {
+                window.browser = window.browser || c;
+              }
             })();
         """.trimIndent()
     }

@@ -113,7 +113,16 @@ class ExtensionsActivity : AppCompatActivity() {
         intent.getStringExtra(EXTRA_INSTALL_ID)?.takeIf { it.isNotBlank() }?.let { id ->
             intent.removeExtra(EXTRA_INSTALL_ID)
             b.etStoreUrlOrId.setText(id)
-            installFromStore(id)
+            if (callingPackage == packageName) {
+                installFromStore(id)
+            } else {
+                AlertDialog.Builder(this)
+                    .setTitle("Install extension?")
+                    .setMessage("An external app requested installing:\n\n$id")
+                    .setPositiveButton("Install") { _, _ -> installFromStore(id) }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
         }
 
         renderList()

@@ -236,6 +236,12 @@ object ChromePrefs {
     fun isAutoListenAfterSpeakEnabled(ctx: Context): Boolean = p(ctx).getBoolean("voice_auto_listen_after_speak", true)
     fun setAutoListenAfterSpeakEnabled(ctx: Context, enabled: Boolean) = p(ctx).edit().putBoolean("voice_auto_listen_after_speak", enabled).apply()
 
+    fun isHideVoiceCardWhenSpeaking(ctx: Context): Boolean = p(ctx).getBoolean("voice_hide_card_when_speaking", false)
+    fun setHideVoiceCardWhenSpeaking(ctx: Context, enabled: Boolean) = p(ctx).edit().putBoolean("voice_hide_card_when_speaking", enabled).apply()
+
+    fun isHideVoiceTextEntirely(ctx: Context): Boolean = p(ctx).getBoolean("voice_hide_text_entirely", false)
+    fun setHideVoiceTextEntirely(ctx: Context, enabled: Boolean) = p(ctx).edit().putBoolean("voice_hide_text_entirely", enabled).apply()
+
     // Localhost OpenAI-compatible Server (.stra Web AI Bridge)
     fun isLocalAiServerEnabled(ctx: Context): Boolean = p(ctx).getBoolean("local_ai_server_enabled", false)
     fun setLocalAiServerEnabled(ctx: Context, enabled: Boolean) = p(ctx).edit().putBoolean("local_ai_server_enabled", enabled).apply()
@@ -246,8 +252,24 @@ object ChromePrefs {
     fun getLocalAiServerPort(ctx: Context): Int = p(ctx).getInt("local_ai_server_port", 11435).coerceIn(1024, 65535)
     fun setLocalAiServerPort(ctx: Context, port: Int) = p(ctx).edit().putInt("local_ai_server_port", port.coerceIn(1024, 65535)).apply()
 
-    fun getLocalAiServerKey(ctx: Context): String = p(ctx).getString("local_ai_server_key", "").orEmpty().trim()
-    fun setLocalAiServerKey(ctx: Context, key: String) = p(ctx).edit().putString("local_ai_server_key", key.trim()).apply()
+    fun getLocalAiServerKey(ctx: Context): String =
+        com.frostysys.chrome.util.KeystoreCrypto.getDecryptedOrMigrate(ctx, p(ctx), "local_ai_server_key")
+
+    fun setLocalAiServerKey(ctx: Context, key: String) {
+        val ed = p(ctx).edit()
+        com.frostysys.chrome.util.KeystoreCrypto.putEncrypted(ctx, ed, "local_ai_server_key", key)
+        ed.apply()
+    }
+
+    fun getOrCreateLocalAiServerKey(ctx: Context): String {
+        val existing = getLocalAiServerKey(ctx)
+        if (existing.isNotBlank()) return existing
+        val bytes = ByteArray(32)
+        java.security.SecureRandom().nextBytes(bytes)
+        val generated = bytes.joinToString("") { "%02x".format(it) }
+        setLocalAiServerKey(ctx, generated)
+        return generated
+    }
 
     fun isLocalAiShowBrowser(ctx: Context): Boolean = p(ctx).getBoolean("local_ai_show_browser", false)
     fun setLocalAiShowBrowser(ctx: Context, show: Boolean) = p(ctx).edit().putBoolean("local_ai_show_browser", show).apply()

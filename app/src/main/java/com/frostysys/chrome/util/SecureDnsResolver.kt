@@ -3,11 +3,14 @@ package com.frostysys.chrome.util
 import android.content.Context
 import android.util.LruCache
 import com.frostysys.chrome.data.ChromePrefs
+import okhttp3.ConnectionSpec
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 data class DnsTestResult(
@@ -19,21 +22,28 @@ data class DnsTestResult(
 
 /**
  * Active DNS-over-HTTPS (DoH) resolver & domain-block checker.
- * Actually queries the user's selected DoH endpoint (via RFC 8484 JSON or Google/Cloudflare/AdGuard
- * JSON DoH APIs) to enforce ad/tracker/malware/family DNS blocking inside WebView request
- * interception AND power the live "Test DNS" action in Settings.
+ * Actually queries the user's selected DoH endpoint over modern TLS to enforce ad/tracker/malware
+ * DNS blocking inside WebView request interception (via non-blocking cached lookup + async warm)
+ * AND power the live "Test DNS" action in Settings.
  */
 object SecureDnsResolver {
 
+    private const val CACHE_TTL_MS = 5L * 60L * 1000L // 5 minutes
+
+    private data class CacheEntry(val blocked: Boolean, val expiresAtMs: Long)
+
     private val client = OkHttpClient.Builder()
+        .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS))
         .connectTimeout(2500, TimeUnit.MILLISECONDS)
         .readTimeout(2500, TimeUnit.MILLISECONDS)
         .followRedirects(true)
         .build()
 
-    // Cache host -> true (blocked by active DoH resolver) / false (allowed)
-    private val blockCache = object : LruCache<String, Boolean>(512) {}
-    @Volatile private var lastResolverKey: String = ""
+    private val cacheLock = Any()
+    private val blockCache = object : LruCache<String, CacheEntry>(512) {}
+    private var lastResolverKey: String = ""
+    private val inFlightHosts = ConcurrentHashMap.newKeySet<String>()
+    private val warmupPool = Executors.newFixedThreadPool(2)
 
     fun getActiveDohUrl(ctx: Context): String {
         val mode = ChromePrefs.getSecureDnsMode(ctx)
@@ -57,28 +67,91 @@ object SecureDnsResolver {
         }
     }
 
+    private fun shouldFilter(ctx: Context): Pair<String, Boolean> {
+        val dohUrl = getActiveDohUrl(ctx)
+        if (dohUrl.isBlank() || !dohUrl.startsWith("https://", true)) return "" to false
+        val opt = DnsCatalog.find(ChromePrefs.getSecureDnsMode(ctx))
+        val active = opt.badge in setOf("AdBlock", "Malware", "Family", "Privacy", "Custom")
+        return dohUrl to active
+    }
+
+    private fun normalizeHost(hostRaw: String): String? {
+        val host = hostRaw.trim().lowercase(Locale.US).trimEnd('.')
+        if (host.isBlank() || host == "localhost" || host.matches(Regex("^\\d+\\.\\d+\\.\\d+\\.\\d+$"))) return null
+        return host
+    }
+
     /**
-     * Checks whether the active DoH resolver blocks `host` (e.g., returns 0.0.0.0, ::, or NXDOMAIN
-     * for ad/malware/adult filtering providers). Runs synchronously and should ONLY be called on
-     * background threads such as WebView `shouldInterceptRequest`.
+     * Non-blocking DoH block check safe for WebView `shouldInterceptRequest`.
+     * Returns immediately from the 5-minute TTL cache; on cache miss, warms the entry asynchronously
+     * on a background executor so page loads never stall for 2.5s per subresource host.
+     */
+    fun checkCachedAndWarmAsync(ctx: Context, hostRaw: String): Boolean {
+        val (dohUrl, active) = shouldFilter(ctx)
+        if (!active) return false
+        val host = normalizeHost(hostRaw) ?: return false
+
+        val now = System.currentTimeMillis()
+        synchronized(cacheLock) {
+            if (lastResolverKey != dohUrl) {
+                blockCache.evictAll()
+                lastResolverKey = dohUrl
+            }
+            val entry = blockCache.get(host)
+            if (entry != null && entry.expiresAtMs > now) {
+                return entry.blocked
+            }
+        }
+
+        val key = "$dohUrl|$host"
+        if (inFlightHosts.add(key)) {
+            warmupPool.execute {
+                try {
+                    val blocked = queryHostBlocked(dohUrl, host)
+                    synchronized(cacheLock) {
+                        if (lastResolverKey == dohUrl) {
+                            blockCache.put(host, CacheEntry(blocked, System.currentTimeMillis() + CACHE_TTL_MS))
+                        }
+                    }
+                } finally {
+                    inFlightHosts.remove(key)
+                }
+            }
+        }
+        return false
+    }
+
+    /**
+     * Synchronous DoH check (call only from background worker threads where blocking is acceptable).
      */
     fun isBlockedByActiveDns(ctx: Context, hostRaw: String): Boolean {
-        val dohUrl = getActiveDohUrl(ctx)
-        if (dohUrl.isBlank()) return false
-        val opt = DnsCatalog.find(ChromePrefs.getSecureDnsMode(ctx))
-        // Only perform inline block checks for filtering resolvers or Custom DoH to keep browsing fast.
-        if (opt.badge !in setOf("AdBlock", "Malware", "Family", "Privacy", "Custom")) return false
+        val (dohUrl, active) = shouldFilter(ctx)
+        if (!active) return false
+        val host = normalizeHost(hostRaw) ?: return false
 
-        val host = hostRaw.trim().lowercase(Locale.US).trimEnd('.')
-        if (host.isBlank() || host == "localhost" || host.matches(Regex("^\\d+\\.\\d+\\.\\d+\\.\\d+$"))) return false
-
-        if (lastResolverKey != dohUrl) {
-            blockCache.evictAll()
-            lastResolverKey = dohUrl
+        val now = System.currentTimeMillis()
+        synchronized(cacheLock) {
+            if (lastResolverKey != dohUrl) {
+                blockCache.evictAll()
+                lastResolverKey = dohUrl
+            }
+            val entry = blockCache.get(host)
+            if (entry != null && entry.expiresAtMs > now) {
+                return entry.blocked
+            }
         }
-        blockCache.get(host)?.let { return it }
 
-        val blocked = runCatching {
+        val blocked = queryHostBlocked(dohUrl, host)
+        synchronized(cacheLock) {
+            if (lastResolverKey == dohUrl) {
+                blockCache.put(host, CacheEntry(blocked, System.currentTimeMillis() + CACHE_TTL_MS))
+            }
+        }
+        return blocked
+    }
+
+    private fun queryHostBlocked(dohUrl: String, host: String): Boolean {
+        return runCatching {
             val req = Request.Builder()
                 .url(jsonQueryUrl(dohUrl, host))
                 .header("Accept", "application/dns-json")
@@ -100,13 +173,13 @@ object SecureDnsResolver {
                 false
             }
         }.getOrDefault(false)
-
-        blockCache.put(host, blocked)
-        return blocked
     }
 
     fun clearCache() {
-        blockCache.evictAll()
+        synchronized(cacheLock) {
+            blockCache.evictAll()
+            lastResolverKey = ""
+        }
     }
 
     /** Sends a real live DoH lookup for `example.com` and measures latency. */
@@ -116,6 +189,9 @@ object SecureDnsResolver {
         val dohUrl = getActiveDohUrl(ctx)
         if (dohUrl.isBlank()) {
             return DnsTestResult(true, opt.name, 0L, "Using device system DNS resolver.")
+        }
+        if (!dohUrl.startsWith("https://", true)) {
+            return DnsTestResult(false, opt.name, 0L, "DoH endpoint must use https://")
         }
         val start = System.currentTimeMillis()
         return runCatching {
@@ -128,7 +204,6 @@ object SecureDnsResolver {
                 if (resp.isSuccessful) {
                     DnsTestResult(true, opt.name, ms, "DoH connected (${resp.code}) · ${ms}ms")
                 } else {
-                    // Some strict wire-format DoH servers return 400/415 on JSON GET — still reachable over TLS.
                     val reachable = resp.code in listOf(400, 405, 415)
                     DnsTestResult(
                         reachable,

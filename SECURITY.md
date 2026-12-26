@@ -6,7 +6,7 @@ Security updates, regression fixes, and privacy improvements are actively provid
 
 | Version | Status | Support Details |
 | :--- | :---: | :--- |
-| **`v0.10`** *(Latest)* | ✅ | Active security patches, bug fixes, and verified GitHub Release APKs (`versionCode 12`) |
+| **`v0.11`** *(Latest)* | ✅ | Active security patches, bug fixes, and verified GitHub Release APKs (`versionCode 13`) |
 | **`< v0.01`** | ❌ | No prior Chrome on Steroids releases supported |
 
 Legacy predecessor builds are no longer maintained in this repository. Users should install and stay up to date with official **Chrome on Steroids** `-github` APKs built directly by GitHub Actions.
@@ -30,11 +30,11 @@ Legacy predecessor builds are no longer maintained in this repository. Users sho
 
 * **Verified In-App APK Updater & Installer (`ChromeUpdater`):**
   * Accessible from **Settings → Updates & installer** and **Settings → About**.
-  * Queries `https://frosty-sys.github.io/CHROMEonSTEROIDS/update.json` over HTTPS first, with automatic fallback to `https://api.github.com/repos/frosty-sys/CHROMEonSTEROIDS/releases/latest`.
-  * Refuses non-HTTPS APK download URLs (`ensureHttps` + `require(info.apkUrl.startsWith("https://"))`).
-  * Streams downloads into an app-private cache directory (`cacheDir/updates/*.part`), automatically deletes stale APK files, and computes SHA-256 on the fly.
+  * Queries `https://frosty-sys.github.io/CHROMEonSTEROIDS/update.json` over HTTPS with modern TLS first, with automatic fallback to `https://api.github.com/repos/frosty-sys/CHROMEonSTEROIDS/releases/latest`.
+  * Refuses non-HTTPS APK download URLs (`ensureHttps` + `require(info.apkUrl.startsWith("https://"))`) and restricts downloads to pinned GitHub release hosts.
+  * Streams downloads into an app-private cache directory (`cacheDir/updates/*.part`), automatically deletes stale APK files, computes SHA-256 on the fly (fail-closed), and verifies that the downloaded APK's signing certificate matches the installed app.
   * Compares the computed digest against the published hash from `update.json` or `SHA256SUMS.txt` and aborts installation immediately on mismatch.
-  * Exposes the verified APK to the Android system package installer exclusively through a scoped `FileProvider` (`${applicationId}.fileprovider`, backed by `res/xml/file_paths.xml`) with `FLAG_GRANT_READ_URI_PERMISSION`.
+  * Exposes the verified APK to the Android system package installer exclusively through a narrowed `FileProvider` (`${applicationId}.fileprovider`, backed by `res/xml/file_paths.xml`) with `FLAG_GRANT_READ_URI_PERMISSION`.
   * Requests `REQUEST_INSTALL_PACKAGES` cleanly through Android 8.0+ `Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES` without attempting silent installs or bypassing user consent.
 * **Isolated Incognito Sessions & Data Deletion:** Incognito tabs separate session state from standard browsing profiles, and **Delete browsing data** (`DeleteDataActivity`) allows granular clearing of history, cookies, site storage, and cache.
 * **Minimal, Purpose-Bound Android Permissions:** Chrome on Steroids requests only permissions directly tied to browser functionality (`INTERNET`, network state, optional voice input/downloads, and `REQUEST_INSTALL_PACKAGES` for user-initiated in-app updates). No broad media-library scraping, SMS, contacts, location tracking, or background Accessibility interception services are required.
@@ -77,7 +77,7 @@ If you discover a security issue affecting WebView handling, `KeystoreCrypto`, `
 
 * **Vulnerability Description:** Clear summary of the issue, affected class/file (e.g., `ChromeUpdater.kt`, `NetworkPolicy.kt`, `build.yml`), and potential impact.
 * **Reproduction Steps:** Minimal step-by-step instructions, sample URL/payload, or proof-of-concept.
-* **Environment Details:** Affected Chrome on Steroids version (e.g., `v0.10`), Android device model, Android OS version (API 23–36), and installed Android System WebView version.
+* **Environment Details:** Affected Chrome on Steroids version (e.g., `v0.11`), Android device model, Android OS version (API 23–36), and installed Android System WebView version.
 * **Suggested Fix *(Optional)*:** Any recommended patch or mitigation ideas.
 
 ### ⏱️ Response Timeline & Disclosure Process

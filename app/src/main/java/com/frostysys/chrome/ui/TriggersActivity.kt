@@ -1037,7 +1037,7 @@ class TriggersActivity : AppCompatActivity() {
             setPadding(p, UiAnimUtil.dp(this, 8), p, 0)
         }
         val etHost = EditText(this).apply {
-            hint = "Host (default 127.0.0.1)"
+            hint = "Loopback host (127.0.0.1 or localhost)"
             setText(ChromePrefs.getLocalAiServerHost(this@TriggersActivity))
         }
         val etPort = EditText(this).apply {
@@ -1046,25 +1046,36 @@ class TriggersActivity : AppCompatActivity() {
             setText(ChromePrefs.getLocalAiServerPort(this@TriggersActivity).toString())
         }
         val etKey = EditText(this).apply {
-            hint = "Optional Bearer API Key"
-            setText(ChromePrefs.getLocalAiServerKey(this@TriggersActivity))
+            hint = "Required Bearer API Key (auto-generated)"
+            setText(ChromePrefs.getOrCreateLocalAiServerKey(this@TriggersActivity))
         }
         box.addView(etHost)
         box.addView(etPort)
         box.addView(etKey)
         AlertDialog.Builder(this)
             .setTitle("Local OpenAI Server Settings")
+            .setMessage("Server binds strictly to loopback (127.0.0.1) and requires this Bearer API key for /v1/* endpoints.")
             .setView(box)
             .setPositiveButton("Save & Restart") { _, _ ->
                 val h = etHost.text.toString().trim().ifBlank { "127.0.0.1" }
                 val port = etPort.text.toString().toIntOrNull()?.coerceIn(1024, 65535) ?: 11435
                 ChromePrefs.setLocalAiServerHost(this, h)
                 ChromePrefs.setLocalAiServerPort(this, port)
-                ChromePrefs.setLocalAiServerKey(this, etKey.text.toString().trim())
+                val suppliedKey = etKey.text.toString().trim()
+                if (suppliedKey.isNotBlank()) {
+                    ChromePrefs.setLocalAiServerKey(this, suppliedKey)
+                } else {
+                    ChromePrefs.getOrCreateLocalAiServerKey(this)
+                }
                 if (ChromePrefs.isLocalAiServerEnabled(this) || LocalOpenAiServer.isRunning()) {
                     LocalOpenAiServer.restart(this)
                 }
-                Toast.makeText(this, "Endpoint set to http://$h:$port/v1", Toast.LENGTH_SHORT).show()
+                val err = LocalOpenAiServer.lastError
+                Toast.makeText(
+                    this,
+                    if (err.isNotBlank()) err else "Endpoint set to http://$h:$port/v1",
+                    Toast.LENGTH_SHORT
+                ).show()
                 render()
             }
             .setNegativeButton("Cancel", null)

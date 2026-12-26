@@ -17,6 +17,7 @@ import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.security.MessageDigest
 import java.util.UUID
 
 /**
@@ -43,20 +44,27 @@ object LocalOpenAiServer {
     fun start(ctx: Context): Boolean {
         if (isRunning()) return true
         val app = ctx.applicationContext
-        val host = ChromePrefs.getLocalAiServerHost(app)
+        val rawHost = ChromePrefs.getLocalAiServerHost(app).trim().ifBlank { "127.0.0.1" }
         val port = ChromePrefs.getLocalAiServerPort(app)
+        // Always ensure a 32-byte Keystore-backed Bearer token exists before binding
+        ChromePrefs.getOrCreateLocalAiServerKey(app)
         return try {
-            val addr = InetAddress.getByName(host)
+            val addr = InetAddress.getByName(rawHost)
+            if (!addr.isLoopbackAddress) {
+                running = false
+                lastError = "Refusing to bind Local AI Server to non-loopback address ($rawHost). Use 127.0.0.1 or localhost."
+                return false
+            }
             val ss = ServerSocket(port, 16, addr)
             serverSocket = ss
             running = true
             lastError = ""
-            activeEndpoint = "http://$host:$port/v1"
+            activeEndpoint = "http://$rawHost:$port/v1"
             scope.launch { acceptLoop(app, ss) }
             true
         } catch (e: Exception) {
             running = false
-            lastError = e.message ?: "Failed to bind $host:$port"
+            lastError = e.message ?: "Failed to bind $rawHost:$port"
             false
         }
     }
@@ -123,13 +131,20 @@ object LocalOpenAiServer {
                 return
             }
 
-            // Optional Bearer API key guard
-            val expectedKey = ChromePrefs.getLocalAiServerKey(app)
-            if (expectedKey.isNotBlank() && path != "/health") {
+            // Mandatory Bearer API key guard (constant-time comparison) for all non-health endpoints
+            val expectedKey = ChromePrefs.getOrCreateLocalAiServerKey(app)
+            if (path != "/health" && path != "/") {
                 val auth = headers["authorization"].orEmpty()
-                val ok = auth == "Bearer $expectedKey" || headers["x-api-key"] == expectedKey
+                val provided = if (auth.startsWith("Bearer ", ignoreCase = true)) {
+                    auth.substring(7).trim()
+                } else {
+                    headers["x-api-key"].orEmpty().trim()
+                }
+                val expectedBytes = expectedKey.toByteArray(Charsets.UTF_8)
+                val providedBytes = provided.toByteArray(Charsets.UTF_8)
+                val ok = providedBytes.isNotEmpty() && MessageDigest.isEqual(expectedBytes, providedBytes)
                 if (!ok) {
-                    val err = JSONObject().put("error", JSONObject().put("message", "Invalid API key").put("type", "auth_error"))
+                    val err = JSONObject().put("error", JSONObject().put("message", "Invalid or missing Bearer API key").put("type", "auth_error"))
                     sendResponse(output, 401, "Unauthorized", "application/json", err.toString())
                     return
                 }
@@ -299,9 +314,8 @@ object LocalOpenAiServer {
             append("HTTP/1.1 $code $statusText\r\n")
             append("Content-Type: $contentType; charset=utf-8\r\n")
             append("Content-Length: ${bytes.size}\r\n")
-            append("Access-Control-Allow-Origin: *\r\n")
-            append("Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key\r\n")
-            append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
+            append("X-Content-Type-Options: nosniff\r\n")
+            append("Cache-Control: no-store\r\n")
             append("Connection: close\r\n\r\n")
         }.toByteArray(Charsets.UTF_8)
         runCatching {

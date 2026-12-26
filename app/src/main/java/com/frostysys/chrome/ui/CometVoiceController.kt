@@ -112,23 +112,40 @@ class CometVoiceController(
     init {
         applyThemeDrawables(curCardTop, curCardBot, curPillBg, curPillStroke, curStopFill)
 
-        // Stop square inside the pill exits Live mode cleanly
-        btnStop.setOnClickListener { close() }
-
-        // Tapping the waveform area of the pill toggles the compact inline typing card
-        centerPill.setOnClickListener {
-            if (!isOpen) return@setOnClickListener
-            if (isTypingMode) {
-                toggleTypingMode(false)
-            } else {
-                showCard()
-                toggleTypingMode(true)
+        // Single tap on the yellow button OR the voice pill activates voice listening (never opens keyboard)
+        val activateVoice: () -> Unit = {
+            if (isOpen) {
+                if (isTypingMode) toggleTypingMode(false)
+                agentLoopJob?.cancel()
+                autoHideCardJob?.cancel()
+                tts?.stop()
+                startListening()
             }
         }
+        btnStop.setOnClickListener { activateVoice() }
+        centerPill.setOnClickListener { activateVoice() }
 
-        // Tapping the reply card itself switches to inline typing so you can follow up
+        // Press & hold on the voice pill or yellow button reveals the typing bar WITHOUT auto-opening keyboard
+        val openTypingNoKeyboard: () -> Boolean = {
+            if (!isOpen) false
+            else {
+                showTypingRowWithoutKeyboard()
+                true
+            }
+        }
+        centerPill.setOnLongClickListener { openTypingNoKeyboard() }
+        btnStop.setOnLongClickListener { openTypingNoKeyboard() }
+
+        // Tapping the reply card reveals the typing bar without auto-opening the keyboard
         responseCard.setOnClickListener {
-            if (!isTypingMode) toggleTypingMode(true)
+            if (!isTypingMode) showTypingRowWithoutKeyboard()
+        }
+
+        // Only open the soft keyboard when the user explicitly taps the text input field
+        etTypeInput.setOnClickListener {
+            etTypeInput.requestFocus()
+            val imm = host.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.showSoftInput(etTypeInput, InputMethodManager.SHOW_IMPLICIT)
         }
 
         btnMute.setOnClickListener {
@@ -143,7 +160,9 @@ class CometVoiceController(
             agentLoopJob?.cancel()
             autoHideCardJob?.cancel()
             tts?.stop()
-            hideCard()
+            if (ChromePrefs.isHideVoiceCardWhenSpeaking(host) || ChromePrefs.isHideVoiceTextEntirely(host)) {
+                hideCard()
+            }
             startListening()
         }
 
@@ -240,9 +259,12 @@ class CometVoiceController(
                     override fun onError(utteranceId: String?) {}
                     override fun onDone(utteranceId: String?) {
                         if (utteranceId == "cos_comet_reply_final" && isOpen && !isTypingMode) {
-                            host.runOnUiThread {
-                                if (!isOpen || isTypingMode) return@runOnUiThread
-                                scheduleCardAutoHide(2_200L)
+                            host.lifecycleScope.launch {
+                                delay(300L)
+                                if (!isOpen || isTypingMode) return@launch
+                                if (ChromePrefs.isHideVoiceCardWhenSpeaking(host) || ChromePrefs.isHideVoiceTextEntirely(host)) {
+                                    hideCard()
+                                }
                                 if (ChromePrefs.isAutoListenAfterSpeakEnabled(host)) {
                                     startListening()
                                 }
@@ -287,22 +309,7 @@ class CometVoiceController(
         }
     }
 
-    private fun showCard() {
-        autoHideCardJob?.cancel()
-        updateCardBottomMargin()
-        if (isCardShown && responseCard.visibility == View.VISIBLE) return
-        isCardShown = true
-        responseCard.visibility = View.VISIBLE
-        responseCard.animate().cancel()
-        responseCard.alpha = 0f
-        responseCard.translationY = UiAnimUtil.dp(host, 14).toFloat()
-        responseCard.animate()
-            .alpha(1f)
-            .translationY(0f)
-            .setDuration(220L)
-            .setInterpolator(smoothOut)
-            .start()
-    }
+    // Card visibility helper moved below with forceShow support
 
     private fun hideCard() {
         autoHideCardJob?.cancel()
@@ -328,27 +335,51 @@ class CometVoiceController(
         }
     }
 
+    private fun showTypingRowWithoutKeyboard() {
+        isTypingMode = true
+        autoHideCardJob?.cancel()
+        stopListening()
+        tts?.stop()
+        hideKeyboard()
+        waveBar.setMode(CometWaveBarView.Mode.IDLE)
+        animateColorsTo(warm = true)
+        showCard(forceShow = true)
+        tvTranscript.visibility = View.GONE
+        typingRow.visibility = View.VISIBLE
+        etTypeInput.clearFocus()
+    }
+
     private fun toggleTypingMode(enable: Boolean) {
         isTypingMode = enable
         if (enable) {
-            autoHideCardJob?.cancel()
-            stopListening()
-            tts?.stop()
-            waveBar.setMode(CometWaveBarView.Mode.IDLE)
-            animateColorsTo(warm = true)
-            showCard()
-            tvTranscript.visibility = View.GONE
-            typingRow.visibility = View.VISIBLE
-            etTypeInput.requestFocus()
-            val imm = host.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-            imm?.showSoftInput(etTypeInput, InputMethodManager.SHOW_IMPLICIT)
+            showTypingRowWithoutKeyboard()
         } else {
             hideKeyboard()
             typingRow.visibility = View.GONE
             tvTranscript.visibility = View.VISIBLE
-            hideCard()
+            if (ChromePrefs.isHideVoiceTextEntirely(host) || ChromePrefs.isHideVoiceCardWhenSpeaking(host)) {
+                hideCard()
+            }
             startListening()
         }
+    }
+
+    private fun showCard(forceShow: Boolean = false) {
+        if (!forceShow && ChromePrefs.isHideVoiceTextEntirely(host)) return
+        autoHideCardJob?.cancel()
+        updateCardBottomMargin()
+        if (isCardShown && responseCard.visibility == View.VISIBLE) return
+        isCardShown = true
+        responseCard.visibility = View.VISIBLE
+        responseCard.animate().cancel()
+        responseCard.alpha = 0f
+        responseCard.translationY = UiAnimUtil.dp(host, 14).toFloat()
+        responseCard.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setDuration(220L)
+            .setInterpolator(smoothOut)
+            .start()
     }
 
     private fun hideKeyboard() {
@@ -509,12 +540,15 @@ class CometVoiceController(
                 }
 
                 anyActionTaken = true
-                // Only show the compact glass card when the AI actually has something to say!
                 if (lastReply.isNotBlank()) {
                     animateColorsTo(warm = false)
                     waveBar.setMode(CometWaveBarView.Mode.SPEAKING)
-                    showCard()
-                    streamWordsIntoTranscript(lastReply, fast = true)
+                    if (!ChromePrefs.isHideVoiceTextEntirely(host) && !ChromePrefs.isHideVoiceCardWhenSpeaking(host)) {
+                        showCard()
+                        streamWordsIntoTranscript(lastReply, fast = true)
+                    } else {
+                        hideCard()
+                    }
                 }
                 onExecuteAction(dir.action, dir.value, dir.extra)
                 agentMemory.add("Step $step: ${dir.action}(${dir.value}${if (dir.extra.isNotBlank()) ", text=${dir.extra}" else ""}) -> $lastReply")
@@ -546,10 +580,15 @@ class CometVoiceController(
         waveBar.setMode(CometWaveBarView.Mode.SPEAKING)
         animateColorsTo(warm = false)
         if (cleanReply.isNotBlank()) {
-            tvTranscript.visibility = View.VISIBLE
-            typingRow.visibility = View.GONE
-            showCard()
-            streamWordsIntoTranscript(cleanReply, fast = false)
+            val shouldHide = ChromePrefs.isHideVoiceTextEntirely(host) || ChromePrefs.isHideVoiceCardWhenSpeaking(host)
+            if (shouldHide) {
+                hideCard()
+            } else {
+                tvTranscript.visibility = View.VISIBLE
+                typingRow.visibility = View.GONE
+                showCard()
+                streamWordsIntoTranscript(cleanReply, fast = false)
+            }
         }
 
         val isIncognitoTab = host.getActiveTabForAgent()?.isIncognito == true
@@ -581,10 +620,12 @@ class CometVoiceController(
         if (!isMuted && ttsReady && !isTypingMode && cleanReply.isNotBlank()) {
             tts?.speak(cleanReply, TextToSpeech.QUEUE_FLUSH, null, "cos_comet_reply_final")
         } else {
-            scheduleCardAutoHide(3_800L)
+            if (ChromePrefs.isHideVoiceCardWhenSpeaking(host) || ChromePrefs.isHideVoiceTextEntirely(host)) {
+                scheduleCardAutoHide(2_200L)
+            }
             if (isOpen && !isTypingMode && ChromePrefs.isAutoListenAfterSpeakEnabled(host)) {
                 host.lifecycleScope.launch {
-                    delay(1_800L)
+                    delay(1_200L)
                     if (isOpen && !isTypingMode && !isListening) startListening()
                 }
             }
