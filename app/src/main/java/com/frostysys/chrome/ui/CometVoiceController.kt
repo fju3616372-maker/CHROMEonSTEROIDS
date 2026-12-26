@@ -14,11 +14,12 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
-import android.view.animation.OvershootInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.TextView
 import android.widget.Toast
@@ -39,31 +40,29 @@ import java.util.Locale
 import java.util.UUID
 
 /**
- * Inline Comet-style Live Voice Agent overlay controller:
- *  - Morphs bottom toolbar icons outward while blooming the live dot-matrix equalizer pill up.
- *  - Renders a floating translucent glass card directly above the toolbar with dynamic
- *    warm amber/gold (listening/thinking) <-> deep teal/cyan (speaking/replying) ambient glow.
- *  - Streams AI responses word-by-word with TTS playback & optional auto-listen continuation.
- *  - Tapping the response card or keyboard icon toggles an inline typing input inside the panel.
+ * 1:1 Comet-style inline Live Voice Agent controller:
+ *  - Expands a compact dot-matrix waveform pill right INSIDE the center of bottomToolbar so
+ *    all 4 toolbar icons stay 100% visible and simply glide slightly outward to make room.
+ *  - Keeps the screen totally unobstructed while idle/listening: the compact translucent glass
+ *    reply card ONLY appears when the AI is replying (or when the user taps the pill to type).
+ *  - Matches Comet's exact warm peach/amber (listening/thinking) <-> deep cyan/teal (speaking)
+ *    gradients, left circular headphones mute toggle, and right circular mic restart button.
  */
 class CometVoiceController(
     private val host: MainActivity,
-    private val rootOverlay: View,
+    private val centerPill: View,
+    private val waveBar: CometWaveBarView,
+    private val btnStop: View,
+    private val stopSquare: View,
     private val responseCard: View,
     private val cardGlowBg: View,
-    private val tvStatus: TextView,
     private val tvTranscript: TextView,
-    private val btnCardClose: View,
     private val btnMute: ImageButton,
-    private val btnKeyboard: ImageButton,
     private val btnMic: ImageButton,
     private val typingRow: View,
     private val etTypeInput: EditText,
     private val btnTypeSend: View,
-    private val livePill: View,
-    private val waveBar: CometWaveBarView,
-    private val btnStop: View,
-    private val toolbarViewsToMorph: () -> List<View>,
+    private val bottomOffsetDp: () -> Int,
     private val onExecuteAction: (action: String, value: String, extra: String) -> Unit
 ) {
 
@@ -76,12 +75,13 @@ class CometVoiceController(
     private var isMuted = false
     private var isTypingMode = false
     private var isListening = false
+    private var isCardShown = false
 
     private var agentLoopJob: Job? = null
     private var streamTextJob: Job? = null
-    private var glowAnimator: ValueAnimator? = null
-    private var currentGlowTop = Color.parseColor("#66B8862D")
-    private var currentGlowBottom = Color.parseColor("#D914181F")
+    private var autoHideCardJob: Job? = null
+    private var pillWidthAnimator: ValueAnimator? = null
+    private var colorAnimator: ValueAnimator? = null
     private val argb = ArgbEvaluator()
     private val smoothOut = PathInterpolatorCompat.create(0.22f, 1f, 0.36f, 1f)
 
@@ -89,36 +89,61 @@ class CometVoiceController(
     private val voiceMessages = mutableListOf<AiChatMessage>()
     private val agentMemory = mutableListOf<String>()
 
-    private val glowWarmTop = Color.parseColor("#66B8862D")
-    private val glowWarmBot = Color.parseColor("#E61B1710")
-    private val glowThinkTop = Color.parseColor("#66A16207")
-    private val glowThinkBot = Color.parseColor("#E616161B")
-    private val glowTealTop = Color.parseColor("#661E5C6B")
-    private val glowTealBot = Color.parseColor("#E6101B20")
-    private val glowIdleTop = Color.parseColor("#40334155")
-    private val glowIdleBot = Color.parseColor("#E614181F")
+    // Comet 1:1 Warm Peach/Amber (listening) <-> Deep Cyan/Teal (speaking) palette
+    private val cardWarmTop = Color.parseColor("#CC6A4F22")
+    private val cardWarmBot = Color.parseColor("#D91E1914")
+    private val cardTealTop = Color.parseColor("#CC1D4652")
+    private val cardTealBot = Color.parseColor("#D90F1A1E")
+
+    private val pillWarmBg = Color.parseColor("#FF2D1E14")
+    private val pillWarmStroke = Color.parseColor("#59E59866")
+    private val stopWarmFill = Color.parseColor("#FFD99B72")
+
+    private val pillTealBg = Color.parseColor("#FF14272D")
+    private val pillTealStroke = Color.parseColor("#5956B4C8")
+    private val stopTealFill = Color.parseColor("#FF5BC0DE")
+
+    private var curCardTop = cardWarmTop
+    private var curCardBot = cardWarmBot
+    private var curPillBg = pillWarmBg
+    private var curPillStroke = pillWarmStroke
+    private var curStopFill = stopWarmFill
 
     init {
-        applyGlowDrawable(glowWarmTop, glowWarmBot)
+        applyThemeDrawables(curCardTop, curCardBot, curPillBg, curPillStroke, curStopFill)
 
+        // Stop square inside the pill exits Live mode cleanly
         btnStop.setOnClickListener { close() }
-        btnCardClose.setOnClickListener { close() }
+
+        // Tapping the waveform area of the pill toggles the compact inline typing card
+        centerPill.setOnClickListener {
+            if (!isOpen) return@setOnClickListener
+            if (isTypingMode) {
+                toggleTypingMode(false)
+            } else {
+                showCard()
+                toggleTypingMode(true)
+            }
+        }
+
+        // Tapping the reply card itself switches to inline typing so you can follow up
+        responseCard.setOnClickListener {
+            if (!isTypingMode) toggleTypingMode(true)
+        }
 
         btnMute.setOnClickListener {
             isMuted = !isMuted
-            btnMute.setImageResource(if (isMuted) R.drawable.ic_volume_off else R.drawable.ic_volume_up)
+            btnMute.setImageResource(if (isMuted) R.drawable.ic_headphones_off else R.drawable.ic_headphones)
             btnMute.alpha = if (isMuted) 0.55f else 1f
             if (isMuted) tts?.stop()
         }
 
-        btnKeyboard.setOnClickListener { toggleTypingMode(!isTypingMode) }
-        responseCard.setOnClickListener {
-            if (!isTypingMode) toggleTypingMode(true)
-        }
         btnMic.setOnClickListener {
             if (isTypingMode) toggleTypingMode(false)
             agentLoopJob?.cancel()
+            autoHideCardJob?.cancel()
             tts?.stop()
+            hideCard()
             startListening()
         }
 
@@ -143,14 +168,23 @@ class CometVoiceController(
         voiceSessionId = UUID.randomUUID().toString()
         voiceMessages.clear()
         agentMemory.clear()
+        autoHideCardJob?.cancel()
         typingRow.visibility = View.GONE
+        tvTranscript.visibility = View.VISIBLE
+        tvTranscript.text = ""
         etTypeInput.setText("")
-        btnMute.setImageResource(if (isMuted) R.drawable.ic_volume_off else R.drawable.ic_volume_up)
-        tvStatus.text = "Listening…"
-        tvTranscript.text = "Ask anything or tell me what to do on this page."
+        btnMute.setImageResource(if (isMuted) R.drawable.ic_headphones_off else R.drawable.ic_headphones)
+
+        // Ensure reply card stays completely hidden on open — only the compact toolbar pill appears!
+        isCardShown = false
+        responseCard.visibility = View.GONE
+        responseCard.alpha = 0f
 
         initTtsIfNeeded()
-        animateOpen()
+        updateCardBottomMargin()
+        animatePillWidth(open = true)
+        animateColorsTo(warm = true)
+        waveBar.setMode(CometWaveBarView.Mode.LISTENING)
         startListening()
     }
 
@@ -161,18 +195,22 @@ class CometVoiceController(
         isTypingMode = false
         agentLoopJob?.cancel()
         streamTextJob?.cancel()
+        autoHideCardJob?.cancel()
         hideKeyboard()
         stopListening()
         runCatching { tts?.stop() }
         waveBar.setMode(CometWaveBarView.Mode.IDLE)
-        animateClose()
+        hideCard()
+        animatePillWidth(open = false)
     }
 
     fun destroy() {
         isOpen = false
         agentLoopJob?.cancel()
         streamTextJob?.cancel()
-        glowAnimator?.cancel()
+        autoHideCardJob?.cancel()
+        pillWidthAnimator?.cancel()
+        colorAnimator?.cancel()
         stopListening()
         runCatching { speechRecognizer?.destroy() }
         speechRecognizer = null
@@ -181,6 +219,15 @@ class CometVoiceController(
             tts?.shutdown()
         }
         tts = null
+    }
+
+    fun updateCardBottomMargin() {
+        val lp = responseCard.layoutParams as? FrameLayout.LayoutParams ?: return
+        val desired = UiAnimUtil.dp(host, bottomOffsetDp())
+        if (lp.bottomMargin != desired) {
+            lp.bottomMargin = desired
+            responseCard.layoutParams = lp
+        }
     }
 
     private fun initTtsIfNeeded() {
@@ -192,11 +239,13 @@ class CometVoiceController(
                     override fun onStart(utteranceId: String?) {}
                     override fun onError(utteranceId: String?) {}
                     override fun onDone(utteranceId: String?) {
-                        if (utteranceId == "cos_comet_reply_final" && isOpen && !isTypingMode &&
-                            ChromePrefs.isAutoListenAfterSpeakEnabled(host)
-                        ) {
+                        if (utteranceId == "cos_comet_reply_final" && isOpen && !isTypingMode) {
                             host.runOnUiThread {
-                                if (isOpen && !isTypingMode) startListening()
+                                if (!isOpen || isTypingMode) return@runOnUiThread
+                                scheduleCardAutoHide(2_200L)
+                                if (ChromePrefs.isAutoListenAfterSpeakEnabled(host)) {
+                                    startListening()
+                                }
                             }
                         }
                     }
@@ -206,118 +255,98 @@ class CometVoiceController(
         }
     }
 
-    private fun animateOpen() {
-        rootOverlay.visibility = View.VISIBLE
-        rootOverlay.alpha = 1f
+    private fun animatePillWidth(open: Boolean) {
+        pillWidthAnimator?.cancel()
+        val parentWidth = (centerPill.parent as? View)?.width ?: host.resources.displayMetrics.widthPixels
+        // Target a compact Comet pill leaving >= 48dp touch width for every one of the 4 toolbar icons
+        val screenDp = (parentWidth / host.resources.displayMetrics.density).toInt()
+        val maxSafePillDp = (screenDp - 4 * 48 - 12).coerceIn(104, 144)
+        val targetWidth = if (open) UiAnimUtil.dp(host, maxSafePillDp) else 0
+        val startWidth = if (centerPill.visibility == View.VISIBLE) centerPill.layoutParams.width.coerceAtLeast(0) else 0
 
-        // Slide existing bottom toolbar icons outward toward left & right edges
-        val items = toolbarViewsToMorph().filter { it.visibility == View.VISIBLE }
-        val mid = (items.size - 1) / 2f
-        items.forEachIndexed { idx, v ->
-            val dir = if (idx < mid) -1f else if (idx > mid) 1f else 0f
-            val dist = UiAnimUtil.dp(host, 64).toFloat()
-            v.animate().cancel()
-            v.animate()
-                .translationX(dir * dist)
-                .scaleX(0.72f)
-                .scaleY(0.72f)
-                .alpha(0f)
-                .setDuration(260L)
-                .setInterpolator(smoothOut)
-                .start()
+        if (open) {
+            centerPill.visibility = View.VISIBLE
+            centerPill.alpha = 0f
+            centerPill.animate().alpha(1f).setDuration(220L).setInterpolator(smoothOut).start()
+        } else {
+            centerPill.animate().alpha(0f).setDuration(180L).setInterpolator(DecelerateInterpolator()).start()
         }
 
-        // Bloom live equalizer pill up from center
-        livePill.animate().cancel()
-        livePill.alpha = 0f
-        livePill.scaleX = 0.72f
-        livePill.scaleY = 0.85f
-        livePill.translationY = UiAnimUtil.dp(host, 18).toFloat()
-        livePill.animate()
-            .alpha(1f)
-            .scaleX(1f)
-            .scaleY(1f)
-            .translationY(0f)
-            .setDuration(320L)
-            .setInterpolator(OvershootInterpolator(1.05f))
-            .start()
-
-        // Rise floating translucent response card above panel
-        responseCard.animate().cancel()
-        responseCard.alpha = 0f
-        responseCard.scaleX = 0.94f
-        responseCard.scaleY = 0.94f
-        responseCard.translationY = UiAnimUtil.dp(host, 24).toFloat()
-        responseCard.animate()
-            .alpha(1f)
-            .scaleX(1f)
-            .scaleY(1f)
-            .translationY(0f)
-            .setStartDelay(55L)
-            .setDuration(310L)
-            .setInterpolator(smoothOut)
-            .start()
-
-        animateGlowTo(glowWarmTop, glowWarmBot)
-        waveBar.setMode(CometWaveBarView.Mode.LISTENING)
+        pillWidthAnimator = ValueAnimator.ofInt(startWidth, targetWidth).apply {
+            duration = if (open) 280L else 220L
+            interpolator = smoothOut
+            addUpdateListener { anim ->
+                val lp = centerPill.layoutParams
+                lp.width = anim.animatedValue as Int
+                centerPill.layoutParams = lp
+                if (!open && lp.width == 0) {
+                    centerPill.visibility = View.GONE
+                }
+            }
+            start()
+        }
     }
 
-    private fun animateClose() {
+    private fun showCard() {
+        autoHideCardJob?.cancel()
+        updateCardBottomMargin()
+        if (isCardShown && responseCard.visibility == View.VISIBLE) return
+        isCardShown = true
+        responseCard.visibility = View.VISIBLE
+        responseCard.animate().cancel()
+        responseCard.alpha = 0f
+        responseCard.translationY = UiAnimUtil.dp(host, 14).toFloat()
+        responseCard.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setDuration(220L)
+            .setInterpolator(smoothOut)
+            .start()
+    }
+
+    private fun hideCard() {
+        autoHideCardJob?.cancel()
+        if (!isCardShown && responseCard.visibility != View.VISIBLE) return
+        isCardShown = false
         responseCard.animate().cancel()
         responseCard.animate()
             .alpha(0f)
-            .scaleX(0.94f)
-            .scaleY(0.94f)
-            .translationY(UiAnimUtil.dp(host, 18).toFloat())
-            .setDuration(190L)
-            .setInterpolator(DecelerateInterpolator())
-            .start()
-
-        livePill.animate().cancel()
-        livePill.animate()
-            .alpha(0f)
-            .scaleX(0.75f)
-            .scaleY(0.85f)
-            .translationY(UiAnimUtil.dp(host, 14).toFloat())
-            .setDuration(200L)
+            .translationY(UiAnimUtil.dp(host, 10).toFloat())
+            .setDuration(180L)
             .setInterpolator(DecelerateInterpolator())
             .withEndAction {
-                if (!isOpen) rootOverlay.visibility = View.GONE
+                if (!isCardShown) responseCard.visibility = View.GONE
             }
             .start()
+    }
 
-        // Glide toolbar icons back smoothly from the sides
-        toolbarViewsToMorph().forEach { v ->
-            v.animate().cancel()
-            v.animate()
-                .translationX(0f)
-                .scaleX(1f)
-                .scaleY(1f)
-                .alpha(1f)
-                .setStartDelay(40L)
-                .setDuration(260L)
-                .setInterpolator(smoothOut)
-                .start()
+    private fun scheduleCardAutoHide(delayMs: Long) {
+        autoHideCardJob?.cancel()
+        autoHideCardJob = host.lifecycleScope.launch {
+            delay(delayMs)
+            if (isOpen && !isTypingMode) hideCard()
         }
     }
 
     private fun toggleTypingMode(enable: Boolean) {
         isTypingMode = enable
         if (enable) {
+            autoHideCardJob?.cancel()
             stopListening()
             tts?.stop()
             waveBar.setMode(CometWaveBarView.Mode.IDLE)
-            animateGlowTo(glowIdleTop, glowIdleBot)
-            tvStatus.text = "Type a command"
+            animateColorsTo(warm = true)
+            showCard()
+            tvTranscript.visibility = View.GONE
             typingRow.visibility = View.VISIBLE
-            typingRow.alpha = 0f
-            typingRow.animate().alpha(1f).setDuration(180L).start()
             etTypeInput.requestFocus()
             val imm = host.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
             imm?.showSoftInput(etTypeInput, InputMethodManager.SHOW_IMPLICIT)
         } else {
             hideKeyboard()
             typingRow.visibility = View.GONE
+            tvTranscript.visibility = View.VISIBLE
+            hideCard()
             startListening()
         }
     }
@@ -332,8 +361,10 @@ class CometVoiceController(
         if (text.isBlank()) return
         etTypeInput.setText("")
         hideKeyboard()
+        isTypingMode = false
+        typingRow.visibility = View.GONE
+        tvTranscript.visibility = View.VISIBLE
         streamTextJob?.cancel()
-        tvTranscript.text = "“$text”"
         handleCommand(text)
     }
 
@@ -342,15 +373,11 @@ class CometVoiceController(
         streamTextJob?.cancel()
         tts?.stop()
         waveBar.setMode(CometWaveBarView.Mode.LISTENING)
-        animateGlowTo(glowWarmTop, glowWarmBot)
-        tvStatus.text = "Listening…"
-        if (tvTranscript.text.isNullOrBlank()) {
-            tvTranscript.text = "Go ahead, I'm listening."
-        }
+        animateColorsTo(warm = true)
 
         if (!SpeechRecognizer.isRecognitionAvailable(host)) {
-            tvStatus.text = "Tap card to type"
-            tvTranscript.text = "Speech recognition isn't available on this device — tap here to type instead."
+            showCard()
+            tvTranscript.text = "Tap here to type a command"
             waveBar.setMode(CometWaveBarView.Mode.IDLE)
             return
         }
@@ -360,15 +387,14 @@ class CometVoiceController(
             setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
                     isListening = true
-                    tvStatus.text = "Listening…"
                 }
 
                 override fun onBeginningOfSpeech() {
-                    waveBar.setAudioLevel(0.7f)
+                    waveBar.setAudioLevel(0.75f)
                 }
 
                 override fun onRmsChanged(rmsdB: Float) {
-                    val level = ((rmsdB + 2f) / 10f).coerceIn(0.2f, 1.0f)
+                    val level = ((rmsdB + 2f) / 10f).coerceIn(0.20f, 1.0f)
                     waveBar.setAudioLevel(level)
                 }
 
@@ -377,9 +403,7 @@ class CometVoiceController(
                 override fun onEndOfSpeech() {
                     isListening = false
                     if (isOpen && !isTypingMode) {
-                        tvStatus.text = "Thinking…"
                         waveBar.setMode(CometWaveBarView.Mode.THINKING)
-                        animateGlowTo(glowThinkTop, glowThinkBot)
                     }
                 }
 
@@ -387,19 +411,15 @@ class CometVoiceController(
                     isListening = false
                     if (!isOpen || isTypingMode) return
                     waveBar.setMode(CometWaveBarView.Mode.IDLE)
-                    animateGlowTo(glowIdleTop, glowIdleBot)
-                    tvStatus.text = "Tap mic or card to type"
-                    tvTranscript.text = when (error) {
-                        SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch that — tap mic to retry or tap here to type."
-                        SpeechRecognizer.ERROR_AUDIO -> "Audio input issue — tap mic to retry."
-                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission required."
-                        else -> "Paused — tap mic to speak or tap here to type."
+                    // Keep screen uncluttered — only show brief hint if user actually needs feedback
+                    if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                        showCard()
+                        tvTranscript.text = "Microphone permission required"
                     }
                 }
 
                 override fun onPartialResults(partialResults: Bundle?) {
-                    val p = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-                    if (!p.isNullOrBlank()) tvTranscript.text = "“$p”"
+                    // Do not pop up the reply card during listening — keep page completely clear!
                 }
 
                 override fun onResults(results: Bundle?) {
@@ -407,11 +427,9 @@ class CometVoiceController(
                     if (!isOpen) return
                     val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
                     if (spoken.isBlank()) {
-                        tvStatus.text = "Tap mic to try again"
                         waveBar.setMode(CometWaveBarView.Mode.IDLE)
                         return
                     }
-                    tvTranscript.text = "“$spoken”"
                     handleCommand(spoken)
                 }
 
@@ -425,7 +443,6 @@ class CometVoiceController(
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
         }
         runCatching { speechRecognizer?.startListening(intent) }.onFailure {
-            tvStatus.text = "Tap card to type"
             Toast.makeText(host, "Could not start voice input", Toast.LENGTH_SHORT).show()
         }
     }
@@ -439,8 +456,7 @@ class CometVoiceController(
     private fun handleCommand(utterance: String) {
         agentLoopJob?.cancel()
         waveBar.setMode(CometWaveBarView.Mode.THINKING)
-        animateGlowTo(glowThinkTop, glowThinkBot)
-        tvStatus.text = "Working…"
+        animateColorsTo(warm = true)
 
         val fast = BrowserAgentHelper.tryLocalCommand(utterance)
         if (fast != null) {
@@ -457,7 +473,6 @@ class CometVoiceController(
 
             for (step in 1..maxSteps) {
                 if (!isOpen) return@launch
-                tvStatus.text = if (step == 1) "Thinking…" else "Step $step…"
                 val activeTab = host.getActiveTabForAgent()
                 val wv = host.getActiveWebViewForAgent()
                 val elements = extractElementsSuspend(wv)
@@ -494,8 +509,13 @@ class CometVoiceController(
                 }
 
                 anyActionTaken = true
-                tvStatus.text = "${dir.action.replace('_', ' ')} · Step $step"
-                streamWordsIntoTranscript(lastReply, fast = true)
+                // Only show the compact glass card when the AI actually has something to say!
+                if (lastReply.isNotBlank()) {
+                    animateColorsTo(warm = false)
+                    waveBar.setMode(CometWaveBarView.Mode.SPEAKING)
+                    showCard()
+                    streamWordsIntoTranscript(lastReply, fast = true)
+                }
                 onExecuteAction(dir.action, dir.value, dir.extra)
                 agentMemory.add("Step $step: ${dir.action}(${dir.value}${if (dir.extra.isNotBlank()) ", text=${dir.extra}" else ""}) -> $lastReply")
                 delay(if (dir.action in listOf("open_url", "search", "reload", "go_back", "go_forward")) 2_100L else 950L)
@@ -522,11 +542,15 @@ class CometVoiceController(
         executeFirst: Boolean
     ) {
         if (!isOpen) return
-        val cleanReply = speakText.replace("**", "")
+        val cleanReply = speakText.replace("**", "").trim()
         waveBar.setMode(CometWaveBarView.Mode.SPEAKING)
-        animateGlowTo(glowTealTop, glowTealBot)
-        tvStatus.text = if (isMuted || !ttsReady) "Done · tap card to type" else "Speaking…"
-        streamWordsIntoTranscript(cleanReply, fast = false)
+        animateColorsTo(warm = false)
+        if (cleanReply.isNotBlank()) {
+            tvTranscript.visibility = View.VISIBLE
+            typingRow.visibility = View.GONE
+            showCard()
+            streamWordsIntoTranscript(cleanReply, fast = false)
+        }
 
         val isIncognitoTab = host.getActiveTabForAgent()?.isIncognito == true
         if (!isIncognitoTab && ChromePrefs.isSaveVoiceHistoryEnabled(host)) {
@@ -554,12 +578,15 @@ class CometVoiceController(
             onExecuteAction(action, value, extra)
         }
 
-        if (!isMuted && ttsReady && !isTypingMode) {
+        if (!isMuted && ttsReady && !isTypingMode && cleanReply.isNotBlank()) {
             tts?.speak(cleanReply, TextToSpeech.QUEUE_FLUSH, null, "cos_comet_reply_final")
-        } else if (isOpen && !isTypingMode && ChromePrefs.isAutoListenAfterSpeakEnabled(host)) {
-            host.lifecycleScope.launch {
-                delay(1_600L)
-                if (isOpen && !isTypingMode && !isListening) startListening()
+        } else {
+            scheduleCardAutoHide(3_800L)
+            if (isOpen && !isTypingMode && ChromePrefs.isAutoListenAfterSpeakEnabled(host)) {
+                host.lifecycleScope.launch {
+                    delay(1_800L)
+                    if (isOpen && !isTypingMode && !isListening) startListening()
+                }
             }
         }
     }
@@ -573,7 +600,7 @@ class CometVoiceController(
         }
         streamTextJob = host.lifecycleScope.launch {
             val sb = StringBuilder()
-            val delayMs = if (fast) 18L else (if (words.size > 40) 28L else 42L)
+            val delayMs = if (fast) 18L else (if (words.size > 30) 26L else 40L)
             for (i in words.indices) {
                 if (!isOpen) return@launch
                 if (i > 0) sb.append(' ')
@@ -584,31 +611,62 @@ class CometVoiceController(
         }
     }
 
-    private fun animateGlowTo(targetTop: Int, targetBottom: Int) {
-        glowAnimator?.cancel()
-        val startTop = currentGlowTop
-        val startBot = currentGlowBottom
-        glowAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 520L
+    private fun animateColorsTo(warm: Boolean) {
+        colorAnimator?.cancel()
+        val sCT = curCardTop
+        val sCB = curCardBot
+        val sPB = curPillBg
+        val sPS = curPillStroke
+        val sSF = curStopFill
+
+        val tCT = if (warm) cardWarmTop else cardTealTop
+        val tCB = if (warm) cardWarmBot else cardTealBot
+        val tPB = if (warm) pillWarmBg else pillTealBg
+        val tPS = if (warm) pillWarmStroke else pillTealStroke
+        val tSF = if (warm) stopWarmFill else stopTealFill
+
+        colorAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 460L
             interpolator = smoothOut
             addUpdateListener { anim ->
                 val f = anim.animatedValue as Float
-                currentGlowTop = argb.evaluate(f, startTop, targetTop) as Int
-                currentGlowBottom = argb.evaluate(f, startBot, targetBottom) as Int
-                applyGlowDrawable(currentGlowTop, currentGlowBottom)
+                curCardTop = argb.evaluate(f, sCT, tCT) as Int
+                curCardBot = argb.evaluate(f, sCB, tCB) as Int
+                curPillBg = argb.evaluate(f, sPB, tPB) as Int
+                curPillStroke = argb.evaluate(f, sPS, tPS) as Int
+                curStopFill = argb.evaluate(f, sSF, tSF) as Int
+                applyThemeDrawables(curCardTop, curCardBot, curPillBg, curPillStroke, curStopFill)
             }
             start()
         }
     }
 
-    private fun applyGlowDrawable(topColor: Int, bottomColor: Int) {
-        val gd = GradientDrawable(
+    private fun applyThemeDrawables(
+        cardTop: Int,
+        cardBot: Int,
+        pillBg: Int,
+        pillStroke: Int,
+        stopFill: Int
+    ) {
+        cardGlowBg.background = GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(topColor, bottomColor)
+            intArrayOf(cardTop, cardBot)
         ).apply {
-            cornerRadius = UiAnimUtil.dp(host, 24).toFloat()
-            setStroke(UiAnimUtil.dp(host, 1), Color.parseColor("#30FFFFFF"))
+            cornerRadius = UiAnimUtil.dp(host, 22).toFloat()
+            setStroke(UiAnimUtil.dp(host, 1), Color.parseColor("#2EFFFFFF"))
         }
-        cardGlowBg.background = gd
+
+        centerPill.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = UiAnimUtil.dp(host, 18).toFloat()
+            setColor(pillBg)
+            setStroke(UiAnimUtil.dp(host, 1), pillStroke)
+        }
+
+        stopSquare.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = UiAnimUtil.dp(host, 4.5f.toInt()).toFloat()
+            setColor(stopFill)
+        }
     }
 }

@@ -240,23 +240,27 @@ class MainActivity : AppCompatActivity(), WebAutomationEngine.ActiveBrowserHost 
 
         cometVoiceController = CometVoiceController(
             host = this,
-            rootOverlay = b.cometVoiceOverlay,
+            centerPill = b.cometCenterPill,
+            waveBar = b.cometWaveBar,
+            btnStop = b.btnCometStop,
+            stopSquare = b.cometStopSquare,
             responseCard = b.cometResponseCard,
             cardGlowBg = b.cometCardGlowBg,
-            tvStatus = b.tvCometStatus,
             tvTranscript = b.tvCometTranscript,
-            btnCardClose = b.btnCometCardClose,
             btnMute = b.btnCometMute,
-            btnKeyboard = b.btnCometKeyboard,
             btnMic = b.btnCometMic,
             typingRow = b.cometTypingRow,
             etTypeInput = b.etCometTypeInput,
             btnTypeSend = b.btnCometTypeSend,
-            livePill = b.cometLivePill,
-            waveBar = b.cometWaveBar,
-            btnStop = b.btnCometStop,
-            toolbarViewsToMorph = {
-                listOf(b.btnBottomHome, b.btnBottomSteroids, b.btnBottomNewTab, b.btnBottomTabs)
+            bottomOffsetDp = {
+                val hasBottomAddr = ChromePrefs.getAddressBarPosition(this) == ChromePrefs.ADDRESS_BAR_BOTTOM &&
+                    activeTab()?.isNewTab == false
+                val hasBottomBar = b.bottomToolbar.visibility == View.VISIBLE
+                when {
+                    hasBottomBar && hasBottomAddr -> 120
+                    hasBottomBar || hasBottomAddr -> 64
+                    else -> 12
+                }
             },
             onExecuteAction = { action, value, extra -> executeAgentAction(action, value, extra) }
         )
@@ -579,6 +583,7 @@ class MainActivity : AppCompatActivity(), WebAutomationEngine.ActiveBrowserHost 
 
         updateNtpBrandWordmark()
         updateTabCounts()
+        if (::cometVoiceController.isInitialized) cometVoiceController.updateCardBottomMargin()
     }
 
     private fun applyTopBarSlot(

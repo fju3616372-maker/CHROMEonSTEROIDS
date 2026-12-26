@@ -688,6 +688,47 @@
                 android:contentDescription="@string/cd_steroids"
                 android:src="@drawable/ic_steroids" />
 
+            <!-- Inline Comet Live Voice Pill (expands smoothly between icons; all 4 icons stay visible!) -->
+            <LinearLayout
+                android:id="@+id/cometCenterPill"
+                android:layout_width="0dp"
+                android:layout_height="36dp"
+                android:layout_gravity="center_vertical"
+                android:layout_marginHorizontal="2dp"
+                android:background="@drawable/bg_comet_pill"
+                android:clickable="true"
+                android:clipToPadding="false"
+                android:focusable="true"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingStart="8dp"
+                android:paddingEnd="5dp"
+                android:visibility="gone">
+
+                <com.frostysys.chrome.ui.CometWaveBarView
+                    android:id="@+id/cometWaveBar"
+                    android:layout_width="0dp"
+                    android:layout_height="26dp"
+                    android:layout_weight="1" />
+
+                <FrameLayout
+                    android:id="@+id/btnCometStop"
+                    android:layout_width="26dp"
+                    android:layout_height="26dp"
+                    android:layout_marginStart="4dp"
+                    android:clickable="true"
+                    android:contentDescription="Stop live voice"
+                    android:focusable="true">
+
+                    <View
+                        android:id="@+id/cometStopSquare"
+                        android:layout_width="16dp"
+                        android:layout_height="16dp"
+                        android:layout_gravity="center"
+                        android:background="@drawable/bg_comet_stop_square" />
+                </FrameLayout>
+            </LinearLayout>
+
             <ImageButton
                 android:id="@+id/btnBottomNewTab"
                 android:layout_width="0dp"
@@ -1051,228 +1092,116 @@
         </FrameLayout>
     </LinearLayout>
 
-    <!-- COMET-STYLE INLINE LIVE VOICE AGENT OVERLAY (floats above bottom toolbar) -->
+    <!-- COMET 1:1 COMPACT FLOATING REPLY CARD (hidden while idle/listening; pops up only on reply or tap-to-type!) -->
     <FrameLayout
-        android:id="@+id/cometVoiceOverlay"
+        android:id="@+id/cometResponseCard"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom"
-        android:clickable="false"
-        android:clipChildren="false"
-        android:clipToPadding="false"
-        android:elevation="18dp"
+        android:layout_marginHorizontal="10dp"
+        android:layout_marginBottom="64dp"
+        android:clickable="true"
+        android:elevation="16dp"
+        android:focusable="true"
         android:visibility="gone">
 
+        <!-- Dynamic ambient frosted warm-amber <-> deep-teal gradient -->
         <LinearLayout
+            android:id="@+id/cometCardGlowBg"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:clipChildren="false"
-            android:clipToPadding="false"
-            android:orientation="vertical"
-            android:paddingHorizontal="12dp"
-            android:paddingBottom="8dp">
+            android:background="@drawable/bg_comet_glass_card"
+            android:gravity="bottom"
+            android:minHeight="56dp"
+            android:orientation="horizontal"
+            android:paddingHorizontal="10dp"
+            android:paddingVertical="10dp">
 
-            <!-- Floating Translucent Response Card ABOVE the toolbar pill -->
+            <!-- Left corner circular headphones/mute button (1:1 Comet) -->
+            <ImageButton
+                android:id="@+id/btnCometMute"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
+                android:background="@drawable/bg_circle_surface"
+                android:backgroundTint="#2E000000"
+                android:contentDescription="Mute voice"
+                android:padding="9dp"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_headphones"
+                app:tint="#E6FFFFFF" />
+
+            <!-- Center text area (1-line slim while listening, compact multi-line top-left while replying) -->
             <FrameLayout
-                android:id="@+id/cometResponseCard"
-                android:layout_width="match_parent"
+                android:id="@+id/cometTextContainer"
+                android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:layout_marginBottom="10dp"
-                android:clickable="true"
-                android:elevation="16dp"
-                android:focusable="true">
+                android:layout_gravity="center_vertical"
+                android:layout_marginHorizontal="8dp"
+                android:layout_weight="1"
+                android:minHeight="36dp">
 
-                <!-- Dynamic ambient warm/teal glow background -->
-                <View
-                    android:id="@+id/cometCardGlowBg"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:background="@drawable/bg_comet_glass_card" />
-
-                <LinearLayout
+                <TextView
+                    android:id="@+id/tvCometTranscript"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:orientation="vertical"
-                    android:paddingHorizontal="16dp"
-                    android:paddingTop="12dp"
-                    android:paddingBottom="10dp">
+                    android:layout_gravity="center_vertical"
+                    android:ellipsize="end"
+                    android:lineSpacingExtra="2dp"
+                    android:maxLines="4"
+                    android:textColor="#F2FFFFFF"
+                    android:textSize="14.5sp" />
 
-                    <!-- Status row + small cancel button -->
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:gravity="center_vertical"
-                        android:orientation="horizontal">
+                <!-- Inline single-line typing field (only visible when user taps card to type) -->
+                <LinearLayout
+                    android:id="@+id/cometTypingRow"
+                    android:layout_width="match_parent"
+                    android:layout_height="36dp"
+                    android:layout_gravity="center_vertical"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:visibility="gone">
 
-                        <View
-                            android:layout_width="8dp"
-                            android:layout_height="8dp"
-                            android:layout_marginEnd="8dp"
-                            android:background="@drawable/bg_circle_surface"
-                            android:backgroundTint="#FF38BDF8" />
+                    <EditText
+                        android:id="@+id/etCometTypeInput"
+                        android:layout_width="0dp"
+                        android:layout_height="match_parent"
+                        android:layout_weight="1"
+                        android:background="@null"
+                        android:hint="Ask anything…"
+                        android:imeOptions="actionSend"
+                        android:inputType="textCapSentences"
+                        android:maxLines="1"
+                        android:paddingHorizontal="4dp"
+                        android:textColor="#FFFFFFFF"
+                        android:textColorHint="#99FFFFFF"
+                        android:textSize="14.5sp" />
 
-                        <TextView
-                            android:id="@+id/tvCometStatus"
-                            android:layout_width="0dp"
-                            android:layout_height="wrap_content"
-                            android:layout_weight="1"
-                            android:text="Listening…"
-                            android:textColor="#CCFFFFFF"
-                            android:textSize="12sp"
-                            android:textStyle="bold" />
-
-                        <ImageButton
-                            android:id="@+id/btnCometCardClose"
-                            android:layout_width="36dp"
-                            android:layout_height="36dp"
-                            android:background="?attr/selectableItemBackgroundBorderless"
-                            android:contentDescription="@string/cd_close"
-                            android:padding="8dp"
-                            android:scaleType="fitCenter"
-                            android:src="@drawable/ic_close"
-                            app:tint="#B3FFFFFF" />
-                    </LinearLayout>
-
-                    <!-- Word-by-word streaming transcript -->
-                    <ScrollView
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="4dp"
-                        android:scrollbars="none">
-
-                        <TextView
-                            android:id="@+id/tvCometTranscript"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:lineSpacingExtra="3dp"
-                            android:maxLines="8"
-                            android:text="Ask anything or tell me what to do on this page."
-                            android:textColor="#FFFFFFFF"
-                            android:textSize="15sp" />
-                    </ScrollView>
-
-                    <!-- Inline Typing Row (revealed when tapping card or keyboard icon) -->
-                    <LinearLayout
-                        android:id="@+id/cometTypingRow"
-                        android:layout_width="match_parent"
-                        android:layout_height="44dp"
-                        android:layout_marginTop="10dp"
-                        android:background="@drawable/bg_omnibox_pill"
-                        android:backgroundTint="#33FFFFFF"
-                        android:gravity="center_vertical"
-                        android:orientation="horizontal"
-                        android:paddingHorizontal="10dp"
-                        android:visibility="gone">
-
-                        <EditText
-                            android:id="@+id/etCometTypeInput"
-                            android:layout_width="0dp"
-                            android:layout_height="match_parent"
-                            android:layout_weight="1"
-                            android:background="@null"
-                            android:hint="Type your command…"
-                            android:imeOptions="actionSend"
-                            android:inputType="textCapSentences"
-                            android:maxLines="1"
-                            android:textColor="#FFFFFFFF"
-                            android:textColorHint="#99FFFFFF"
-                            android:textSize="14sp" />
-
-                        <ImageButton
-                            android:id="@+id/btnCometTypeSend"
-                            android:layout_width="34dp"
-                            android:layout_height="34dp"
-                            android:background="@drawable/bg_circle_surface"
-                            android:backgroundTint="#FFFFFFFF"
-                            android:contentDescription="@string/cd_send"
-                            android:padding="7dp"
-                            android:scaleType="fitCenter"
-                            android:src="@drawable/ic_send_up"
-                            app:tint="#FF0F172A" />
-                    </LinearLayout>
-
-                    <!-- Bottom mini action bar inside card: Mute | Keyboard | Mic -->
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="38dp"
-                        android:layout_marginTop="6dp"
-                        android:gravity="center_vertical"
-                        android:orientation="horizontal">
-
-                        <ImageButton
-                            android:id="@+id/btnCometMute"
-                            android:layout_width="38dp"
-                            android:layout_height="38dp"
-                            android:background="?attr/selectableItemBackgroundBorderless"
-                            android:contentDescription="Mute voice"
-                            android:padding="8dp"
-                            android:scaleType="fitCenter"
-                            android:src="@drawable/ic_volume_up"
-                            app:tint="#CCFFFFFF" />
-
-                        <ImageButton
-                            android:id="@+id/btnCometKeyboard"
-                            android:layout_width="38dp"
-                            android:layout_height="38dp"
-                            android:layout_marginStart="4dp"
-                            android:background="?attr/selectableItemBackgroundBorderless"
-                            android:contentDescription="Type instead"
-                            android:padding="8dp"
-                            android:scaleType="fitCenter"
-                            android:src="@drawable/ic_keyboard"
-                            app:tint="#CCFFFFFF" />
-
-                        <View
-                            android:layout_width="0dp"
-                            android:layout_height="1dp"
-                            android:layout_weight="1" />
-
-                        <ImageButton
-                            android:id="@+id/btnCometMic"
-                            android:layout_width="38dp"
-                            android:layout_height="38dp"
-                            android:background="@drawable/bg_circle_surface"
-                            android:backgroundTint="#26FFFFFF"
-                            android:contentDescription="@string/cd_voice_search"
-                            android:padding="8dp"
-                            android:scaleType="fitCenter"
-                            android:src="@drawable/ic_mic"
-                            app:tint="#FFFFFFFF" />
-                    </LinearLayout>
+                    <ImageButton
+                        android:id="@+id/btnCometTypeSend"
+                        android:layout_width="30dp"
+                        android:layout_height="30dp"
+                        android:background="@drawable/bg_circle_surface"
+                        android:backgroundTint="#FFFFFFFF"
+                        android:contentDescription="@string/cd_send"
+                        android:padding="6dp"
+                        android:scaleType="fitCenter"
+                        android:src="@drawable/ic_send_up"
+                        app:tint="#FF111827" />
                 </LinearLayout>
             </FrameLayout>
 
-            <!-- Morphing Live Waveform Pill (replaces bottom toolbar smoothly) -->
-            <LinearLayout
-                android:id="@+id/cometLivePill"
-                android:layout_width="match_parent"
-                android:layout_height="48dp"
-                android:layout_gravity="center_horizontal"
-                android:background="@drawable/bg_comet_pill"
-                android:elevation="12dp"
-                android:gravity="center_vertical"
-                android:orientation="horizontal"
-                android:paddingHorizontal="12dp">
-
-                <com.frostysys.chrome.ui.CometWaveBarView
-                    android:id="@+id/cometWaveBar"
-                    android:layout_width="0dp"
-                    android:layout_height="34dp"
-                    android:layout_weight="1" />
-
-                <ImageButton
-                    android:id="@+id/btnCometStop"
-                    android:layout_width="36dp"
-                    android:layout_height="36dp"
-                    android:layout_marginStart="8dp"
-                    android:background="@drawable/bg_circle_surface"
-                    android:backgroundTint="#2EFFFFFF"
-                    android:contentDescription="Stop live voice"
-                    android:padding="8dp"
-                    android:scaleType="fitCenter"
-                    android:src="@drawable/ic_stop_square"
-                    app:tint="#FFFFFFFF" />
-            </LinearLayout>
+            <!-- Right corner circular mic button (1:1 Comet) -->
+            <ImageButton
+                android:id="@+id/btnCometMic"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
+                android:background="@drawable/bg_circle_surface"
+                android:backgroundTint="#2E000000"
+                android:contentDescription="@string/cd_voice_search"
+                android:padding="9dp"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_mic"
+                app:tint="#E6FFFFFF" />
         </LinearLayout>
     </FrameLayout>
 

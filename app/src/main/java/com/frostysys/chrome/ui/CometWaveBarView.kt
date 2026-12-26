@@ -12,8 +12,8 @@ import kotlin.math.abs
 import kotlin.math.sin
 
 /**
- * Silky 60fps dot-matrix equalizer bar inspired by the Comet live voice bar.
- * Smoothly blends between warm amber/gold (listening/thinking) and cool cyan/teal (speaking/idle).
+ * Crisp 60fps dot-matrix equalizer matching the Comet live voice pill 1:1.
+ * Smoothly blends between warm peach/amber (listening/thinking) and cyan-teal (speaking).
  */
 class CometWaveBarView @JvmOverloads constructor(
     context: Context,
@@ -24,38 +24,38 @@ class CometWaveBarView @JvmOverloads constructor(
     enum class Mode { IDLE, LISTENING, THINKING, SPEAKING }
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val cols = 18
+    private val cols = 14
     private val rows = 5
     private var phase = 0f
     private var currentLevel = 0.25f
     private var targetLevel = 0.25f
-    private var colorMix = 0f // 0 = cyan/teal, 1 = amber/gold
+    private var colorMix = 1f // 0 = cyan/teal, 1 = warm peach/amber
     private var targetColorMix = 1f
     private val argb = ArgbEvaluator()
     private var animator: ValueAnimator? = null
 
-    private val colorCyan = 0xFF38BDF8.toInt()
-    private val colorTeal = 0xFF14B8A6.toInt()
-    private val colorAmber = 0xFFF59E0B.toInt()
-    private val colorGold = 0xFFFBBF24.toInt()
+    private val colorCyan = 0xFF6CCCE0.toInt()
+    private val colorTeal = 0xFF4FB3C8.toInt()
+    private val colorAmber = 0xFFE89D6C.toInt()
+    private val colorGold = 0xFFF2BC8E.toInt()
 
     fun setMode(mode: Mode) {
         when (mode) {
             Mode.IDLE -> {
-                targetLevel = 0.2f
-                targetColorMix = 0.15f
+                targetLevel = 0.18f
+                targetColorMix = 0.85f
             }
             Mode.LISTENING -> {
-                targetLevel = 0.55f
-                targetColorMix = 0.92f
+                targetLevel = 0.50f
+                targetColorMix = 1.0f
             }
             Mode.THINKING -> {
-                targetLevel = 0.65f
-                targetColorMix = 0.78f
+                targetLevel = 0.62f
+                targetColorMix = 0.90f
             }
             Mode.SPEAKING -> {
-                targetLevel = 0.85f
-                targetColorMix = 0.12f
+                targetLevel = 0.86f
+                targetColorMix = 0.0f
             }
         }
         invalidate()
@@ -83,10 +83,9 @@ class CometWaveBarView @JvmOverloads constructor(
             repeatCount = ValueAnimator.INFINITE
             interpolator = LinearInterpolator()
             addUpdateListener { anim ->
-                val raw = anim.animatedValue as Float
-                phase = raw
-                currentLevel += (targetLevel - currentLevel) * 0.12f
-                colorMix += (targetColorMix - colorMix) * 0.08f
+                phase = anim.animatedValue as Float
+                currentLevel += (targetLevel - currentLevel) * 0.14f
+                colorMix += (targetColorMix - colorMix) * 0.10f
                 invalidate()
             }
             start()
@@ -99,22 +98,22 @@ class CometWaveBarView @JvmOverloads constructor(
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
 
-        val padX = w * 0.08f
+        val padX = w * 0.06f
         val padY = h * 0.18f
         val usableW = w - padX * 2f
         val usableH = h - padY * 2f
         val dx = usableW / (cols - 1).coerceAtLeast(1)
         val dy = usableH / (rows - 1).coerceAtLeast(1)
-        val baseRadius = (minOf(dx, dy) * 0.34f).coerceIn(2.0f, 5.5f)
+        val dotRadius = (minOf(dx, dy) * 0.28f).coerceIn(1.5f, 3.2f)
         val midRow = (rows - 1) / 2f
         val midCol = (cols - 1) / 2f
 
         for (c in 0 until cols) {
             val colNorm = 1f - (abs(c - midCol) / midCol.coerceAtLeast(1f))
-            val env = 0.25f + 0.75f * (colNorm * colNorm)
-            val w1 = (sin(phase * 1.45f + c * 0.58f) + 1f) * 0.5f
-            val w2 = (sin(phase * 2.15f - c * 0.34f) + 1f) * 0.5f
-            val amp = ((w1 * 0.62f + w2 * 0.38f) * currentLevel * env).coerceIn(0.08f, 1f)
+            val env = 0.22f + 0.78f * (colNorm * colNorm)
+            val w1 = (sin(phase * 1.55f + c * 0.62f) + 1f) * 0.5f
+            val w2 = (sin(phase * 2.25f - c * 0.38f) + 1f) * 0.5f
+            val amp = ((w1 * 0.60f + w2 * 0.40f) * currentLevel * env).coerceIn(0.06f, 1f)
             val activeRows = amp * midRow
 
             val warmCol = argb.evaluate(c / (cols - 1f), colorAmber, colorGold) as Int
@@ -123,12 +122,12 @@ class CometWaveBarView @JvmOverloads constructor(
 
             for (r in 0 until rows) {
                 val dist = abs(r - midRow)
-                val lit = (1f - (dist / (activeRows + 0.65f))).coerceIn(0f, 1f)
-                val alpha = (34 + lit * 221).toInt().coerceIn(28, 255)
+                val lit = (1f - (dist / (activeRows + 0.55f))).coerceIn(0f, 1f)
+                val alpha = (28 + lit * 227).toInt().coerceIn(24, 255)
                 paint.color = (dotColor and 0x00FFFFFF) or (alpha shl 24)
                 val cx = padX + c * dx
                 val cy = padY + r * dy
-                val rad = baseRadius * (0.68f + lit * 0.42f)
+                val rad = dotRadius * (0.72f + lit * 0.36f)
                 canvas.drawCircle(cx, cy, rad, paint)
             }
         }
