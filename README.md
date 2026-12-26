@@ -86,7 +86,7 @@ Instead of a locked-in chatbot, the AI button opens the Chrome-styled **Steroids
   - **Downloads** preferences
   - **Site Settings** & **Languages**
   - **Updates & Installer** (check updates, download APK, verify SHA-256 + `packageName`, manage unknown-app permission)
-  - **About** (`v0.10`, `versionCode 12`, quick update check, links)
+  - **About** (`v0.11`, `versionCode 13`, quick update check, links)
 - **Built-In Ad & Tracker Blocker (`AdBlocker.kt`):** Filters advertising and tracking requests inside `WebViewClient` interception and automatically injects a trailing dot after `.com` on YouTube URLs when enabled.
 - **Strict Network Policy (`NetworkPolicy.kt`):** Enforces HTTPS for public AI endpoints while allowing HTTP only on private LAN/loopback hosts.
 
@@ -123,7 +123,7 @@ Built directly into **Settings → Updates & installer** and **Settings → Abou
 
 ### Option 1: Direct APK Download (Recommended)
 1. Open the [Latest Release](https://github.com/frosty-sys/CHROMEonSTEROIDS/releases/latest) page or the project website (`website/index.html`).
-2. Download **`ChromeOnSteroids-v0.10-github.apk`** (or the latest automatically versioned `-github` APK).
+2. Download **`ChromeOnSteroids-v0.11-github.apk`** (or the latest automatically versioned `-github` APK).
 3. *(Optional)* Verify integrity using the published `SHA256SUMS.txt`:
    ```bash
    sha256sum -c SHA256SUMS.txt --ignore-missing
@@ -132,11 +132,11 @@ Built directly into **Settings → Updates & installer** and **Settings → Abou
 
 ### Option 2: Install via ADB
 ```bash
-adb install ChromeOnSteroids-v0.10-github.apk
+adb install ChromeOnSteroids-v0.11-github.apk
 ```
 To upgrade an existing installation in place:
 ```bash
-adb install -r ChromeOnSteroids-v0.10-github.apk
+adb install -r ChromeOnSteroids-v0.11-github.apk
 ```
 
 ### Option 3: Update In-App After First Install
@@ -270,7 +270,7 @@ python3 .github/scripts/bump_version.py --sync-current
 chrome-on-steroids/  (GitHub repo: frosty-sys/CHROMEonSTEROIDS)
 ├── app/
 │   ├── releases/
-│   │   ├── RELEASE_NOTES_v0.10.md          # Current release notes (v0.10)
+│   │   ├── RELEASE_NOTES_v0.11.md          # Current release notes (v0.11)
 │   │   ├── RELEASE_NOTES_v0.01.md          # Previous release notes
 │   │   └── TEMPLATE.md                     # Template for future releases
 │   ├── src/
@@ -323,7 +323,7 @@ chrome-on-steroids/  (GitHub repo: frosty-sys/CHROMEonSTEROIDS)
 │   ├── workflows/                          # build.yml, bump-version.yml, deploy-website.yml
 │   └── pull_request_template.md
 ├── AI_SYSTEM.md                            # Deep-dive Steroids on Chrome AI routing docs
-├── CHANGELOG.md                            # Release changelog (v0.10)
+├── CHANGELOG.md                            # Release changelog (v0.11)
 ├── CODE_OF_CONDUCT.md                      # Contributor Covenant Code of Conduct
 ├── CONTRIBUTING.md                         # Developer setup & PR guidelines
 ├── documentation.md                        # Complete technical & user manual
@@ -339,7 +339,7 @@ chrome-on-steroids/  (GitHub repo: frosty-sys/CHROMEonSTEROIDS)
 ## 🛠️ Troubleshooting
 
 ### App will not install on my device
-- Confirm you downloaded **`ChromeOnSteroids-v0.10-github.apk`** from the official [Releases page](https://github.com/frosty-sys/CHROMEonSTEROIDS/releases).
+- Confirm you downloaded **`ChromeOnSteroids-v0.11-github.apk`** from the official [Releases page](https://github.com/frosty-sys/CHROMEonSTEROIDS/releases).
 - On Android 8.0+, enable **Install unknown apps** for the browser, file manager, or Chrome on Steroids itself (when updating in-app).
 - Check free storage space and verify the download digest against `SHA256SUMS.txt`.
 - If switching from a differently signed debug build, uninstall the debug APK first (different signing keys cannot upgrade in place).
@@ -437,7 +437,7 @@ Open **⋮ Menu → Settings** (or use the built-in Settings search bar) to conf
 8. **Downloads, Site Settings & Languages:** Manage local download behavior, JavaScript/cookie/site controls, and preferred languages.
 9. **Default Browser & Notifications:** Guidance for setting Chrome on Steroids as your default Android browser and managing notification preferences.
 10. **Updates & Installer (`ChromeUpdater.kt`):**
-    - Shows installed `versionName` (`v0.10`) and `versionCode` (`12`).
+    - Shows installed `versionName` (`v0.11`) and `versionCode` (`13`).
     - Checks `https://frosty-sys.github.io/CHROMEonSTEROIDS/update.json` with automatic fallback to GitHub Releases REST API.
     - Displays release summary, APK filename, download size, and SHA-256 verification status.
     - Offers one-tap **Download & Install** with live horizontal progress bar and Android 8.0+ unknown-source permission management.
@@ -471,18 +471,18 @@ Although **ChromeUpdater** verifies SHA-256 checksums automatically inside the a
 sha256sum -c SHA256SUMS.txt --ignore-missing
 
 # Compute digest directly
-sha256sum ChromeOnSteroids-v0.10-github.apk
+sha256sum ChromeOnSteroids-v0.11-github.apk
 ```
 
 ### Windows (PowerShell)
 ```powershell
-Get-FileHash .\ChromeOnSteroids-v0.10-github.apk -Algorithm SHA256
+Get-FileHash .\ChromeOnSteroids-v0.11-github.apk -Algorithm SHA256
 # Compare output (case-insensitive) against SHA256SUMS.txt
 ```
 
 ### Verify APK Signature Schemes (`v1 + v2 + v3`)
 ```bash
-apksigner verify --verbose --print-certs ChromeOnSteroids-v0.10-github.apk
+apksigner verify --verbose --print-certs ChromeOnSteroids-v0.11-github.apk
 ```
 
 Confirm that `Verified using v1 scheme (JAR signing): true` and `v2`/`v3` are enabled so the APK installs cleanly on **Android 6.0 Marshmallow** as well as modern Android 12–16 devices.
@@ -495,7 +495,7 @@ Confirm that `Verified using v1 scheme (JAR signing): true` and `v2`/`v3` are en
 No. Every screen, list row, popup menu, and dialog is built strictly with pure Kotlin and Android XML layouts using `ViewBinding`.
 
 **Why are there still `rnatv` references inside GitHub URLs?**
-The repository itself is hosted at `github.com/frosty-sys/CHROMEonSTEROIDS` so GitHub Pages update feeds (`https://frosty-sys.github.io/CHROMEonSTEROIDS/update.json`), existing stars/issues, and release history stay intact without breaking links. All app code, package IDs (`com.frostysys.chromeonsteroids`), APK filenames (`ChromeOnSteroids-v0.10-github.apk`), docs, website UI, and Help Center guides are fully branded for **Chrome on Steroids**.
+The repository itself is hosted at `github.com/frosty-sys/CHROMEonSTEROIDS` so GitHub Pages update feeds (`https://frosty-sys.github.io/CHROMEonSTEROIDS/update.json`), existing stars/issues, and release history stay intact without breaking links. All app code, package IDs (`com.frostysys.chromeonsteroids`), APK filenames (`ChromeOnSteroids-v0.11-github.apk`), docs, website UI, and Help Center guides are fully branded for **Chrome on Steroids**.
 
 **Is an F-Droid build published?**
 No. By design, `.github/workflows/build.yml` builds and publishes only the signed `-github` universal APK (`:app:assembleGithubRelease`), its matching source archive, and `SHA256SUMS.txt`.
